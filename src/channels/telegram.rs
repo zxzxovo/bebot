@@ -439,8 +439,11 @@ impl TelegramAdapter {
         let mut report = SendReport::default();
 
         if !trimmed.is_empty() {
-            let html_mode = msg.mentions.iter().any(|m| {
-                is_numeric_tg_handle(&m.handle) && trimmed.contains(&format!("@{}", m.name))
+            let html_mode = split_mentions(trimmed, &msg.mentions).iter().any(|part| {
+                matches!(
+                    part,
+                    OutboundPart::Mention(m) if is_numeric_tg_handle(&m.handle)
+                )
             });
             let chunk_limit = if html_mode { 3500 } else { 4000 };
             let chunks = split_telegram_chunks(trimmed, chunk_limit);
@@ -655,14 +658,24 @@ fn render_telegram_mentions(content: &str, mentions: &[OutboundMention]) -> (Str
     });
     let mut out = String::with_capacity(content.len());
     if !has_numeric {
-        for part in parts {
+        for (idx, part) in parts.iter().enumerate() {
             match part {
-                OutboundPart::Text(text) => out.push_str(&text),
+                OutboundPart::Text(text) => out.push_str(text),
                 OutboundPart::Mention(m) => {
                     let username = m.handle.trim().trim_start_matches('@');
                     if !username.is_empty() {
                         out.push('@');
                         out.push_str(username);
+                        if matches!(
+                            parts.get(idx + 1),
+                            Some(OutboundPart::Text(next))
+                                if next
+                                    .chars()
+                                    .next()
+                                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+                        ) {
+                            out.push(' ');
+                        }
                     } else {
                         out.push('@');
                         out.push_str(&m.name);
@@ -1181,19 +1194,12 @@ impl TelegramInbound {
         match reply {
             Ok(Some(reply)) => {
                 let reply_msg_id = reply.message_id.clone();
-                // Text-only replies keep quoting in groups as before; image-carrying replies
-                // follow the image tool's "reply to original message" setting.
-                let quote_original = if reply.media_paths.is_empty() {
-                    is_group
-                } else {
-                    reply.reply_to_original
-                };
                 let outbound = OutboundMessage {
                     external_chat_id: chat_id_str,
-                    reply_to_message_id: quote_original.then(|| msg.message_id.to_string()),
+                    reply_to_message_id: reply.reply_to_original.then(|| msg.message_id.to_string()),
                     content: reply.content,
                     media_paths: reply.media_paths,
-                    mentions: Vec::new(),
+                    mentions: reply.mentions,
                 };
                 let outcome = if db
                     .is_chat_allowed(ChannelKind::Telegram, &outbound.external_chat_id)
@@ -1490,6 +1496,11 @@ mod tests {
         let (text, html) = render_telegram_mentions("你好 @阿强 来看看", &mentions);
         assert!(!html);
         assert_eq!(text, "你好 @aqiang 来看看");
+
+        // ASCII word chars right after a Chinese mention need a separating space once rewritten.
+        let (spaced, html) = render_telegram_mentions("@阿强123", &mentions);
+        assert!(!html);
+        assert_eq!(spaced, "@aqiang 123");
     }
 
     #[test]

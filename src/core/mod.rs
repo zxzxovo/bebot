@@ -6,6 +6,7 @@ pub mod policy;
 pub mod routine;
 pub mod tool;
 
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -13,7 +14,7 @@ use async_stream::stream;
 use chrono::Local;
 use futures_util::{Stream, StreamExt};
 
-use crate::core::channel::InboundMessage;
+use crate::core::channel::{InboundMessage, OutboundMention, OutboundPart, split_mentions};
 use crate::core::llm::{ChatTurn, LlmGateway, LlmRequest, LlmStreamEvent, LlmToolCall};
 use crate::core::media::{ImageBudget, MediaStore, role_uses_images};
 use crate::core::memory::{
@@ -38,6 +39,234 @@ use crate::types::{
 
 const MAX_TOOL_ROUNDS: usize = 4;
 const IMAGE_TOKEN_ESTIMATE: usize = 800;
+const MAX_PROMPT_MENTION_PARTICIPANTS: usize = 20;
+
+#[derive(Debug, Default)]
+pub(crate) struct ConversationMentions {
+    pub prompt_labels: Vec<String>,
+    pub outbound_candidates: Vec<OutboundMention>,
+}
+
+/// Strip an optional leading `[[reply]]` or `[[plain]]` directive emitted by the model on
+/// external channels. Returns `(explicit_quote_choice, cleaned_content)`.
+fn parse_reply_mode_directive(raw: &str) -> (Option<bool>, String) {
+    let trimmed = raw.trim();
+    for (tag, quote) in [("[[reply]]", true), ("[[plain]]", false)] {
+        if let Some(prefix) = trimmed.get(..tag.len())
+            && prefix.eq_ignore_ascii_case(tag)
+        {
+            let rest = trimmed[tag.len()..].trim_start();
+            return (Some(quote), rest.to_string());
+        }
+    }
+    (None, trimmed.to_string())
+}
+
+fn clean_mention_alias(raw: &str) -> Option<String> {
+    let stripped = raw.trim().trim_start_matches('@').trim();
+    if stripped.is_empty() {
+        None
+    } else {
+        Some(stripped.to_string())
+    }
+}
+
+fn normalize_handle_key(channel: ChannelKind, handle: &str) -> String {
+    let trimmed = handle.trim();
+    match channel {
+        ChannelKind::Telegram => trimmed.trim_start_matches('@').to_ascii_lowercase(),
+        ChannelKind::Qq | ChannelKind::Web => trimmed.to_string(),
+    }
+}
+
+/// Resolve all unambiguous `@alias -> platform handle` mappings for participants who have actually
+/// appeared in `conv` on `conv.channel`, plus a compact list of mentionable member names for the
+/// system prompt.
+pub(crate) fn resolve_conversation_mentions(
+    db: &Db,
+    conv: &ConversationRecord,
+    extra_sender: Option<(&str, &str)>,
+) -> AppResult<ConversationMentions> {
+    if conv.channel == ChannelKind::Web {
+        return Ok(ConversationMentions::default());
+    }
+
+    struct Participant {
+        owner_key: String,
+        handle: String,
+        preferred_labels: Vec<String>,
+        aliases: Vec<String>,
+    }
+
+    let mut raw_pairs: Vec<(String, String)> = Vec::new();
+    if let Some((name, handle)) = extra_sender
+        && !handle.trim().is_empty()
+    {
+        raw_pairs.push((name.to_string(), handle.to_string()));
+    }
+    raw_pairs.extend(db.list_recent_conversation_sender_identities(&conv.id)?);
+
+    let mut person_cache: HashMap<String, Option<crate::types::PersonDto>> = HashMap::new();
+    let mut participants: Vec<Participant> = Vec::new();
+    let mut owner_index: HashMap<String, usize> = HashMap::new();
+
+    for (sender_name, raw_handle) in raw_pairs {
+        let handle = raw_handle.trim().to_string();
+        if handle.is_empty() {
+            continue;
+        }
+        let handle_key = normalize_handle_key(conv.channel, &handle);
+        if handle_key.is_empty() {
+            continue;
+        }
+        let person = if let Some(cached) = person_cache.get(&handle_key) {
+            cached.clone()
+        } else {
+            let found = db.find_person_by_identity(conv.channel, &handle)?;
+            person_cache.insert(handle_key.clone(), found.clone());
+            found
+        };
+
+        let owner_key = match &person {
+            Some(p) => format!("p:{}", p.id),
+            None => format!("h:{handle_key}"),
+        };
+
+        let idx = if let Some(&existing) = owner_index.get(&owner_key) {
+            existing
+        } else {
+            let idx = participants.len();
+            owner_index.insert(owner_key.clone(), idx);
+            participants.push(Participant {
+                owner_key,
+                handle: handle.clone(),
+                preferred_labels: Vec::new(),
+                aliases: Vec::new(),
+            });
+            idx
+        };
+
+        let entry = &mut participants[idx];
+        let push_unique = |list: &mut Vec<String>, candidate: Option<String>| {
+            if let Some(alias) = candidate
+                && !list.iter().any(|existing| existing.eq_ignore_ascii_case(&alias))
+            {
+                list.push(alias);
+            }
+        };
+
+        if let Some(p) = &person {
+            push_unique(&mut entry.preferred_labels, clean_mention_alias(&p.name));
+            push_unique(&mut entry.aliases, clean_mention_alias(&p.name));
+            if let Some(nick) = p.nickname.as_deref() {
+                push_unique(&mut entry.aliases, clean_mention_alias(nick));
+            }
+            for ident in &p.identities {
+                if ident.channel == conv.channel
+                    && normalize_handle_key(conv.channel, &ident.handle) == handle_key
+                {
+                    push_unique(
+                        &mut entry.preferred_labels,
+                        clean_mention_alias(&ident.display_name),
+                    );
+                    push_unique(&mut entry.aliases, clean_mention_alias(&ident.display_name));
+                }
+            }
+        }
+
+        push_unique(&mut entry.preferred_labels, clean_mention_alias(&sender_name));
+        push_unique(&mut entry.aliases, clean_mention_alias(&sender_name));
+
+        match conv.channel {
+            ChannelKind::Telegram => {
+                if handle.starts_with('@')
+                    && let Some(username) = clean_mention_alias(&handle)
+                {
+                    push_unique(&mut entry.preferred_labels, Some(username.clone()));
+                    push_unique(&mut entry.aliases, Some(username));
+                }
+            }
+            ChannelKind::Qq => {
+                if handle.chars().all(|c| c.is_ascii_digit()) {
+                    push_unique(&mut entry.aliases, Some(handle.clone()));
+                }
+            }
+            ChannelKind::Web => {}
+        }
+
+        if let Some(p) = &person
+            && let Some(nick) = p.nickname.as_deref()
+        {
+            push_unique(&mut entry.preferred_labels, clean_mention_alias(nick));
+        }
+    }
+
+    let mut alias_owners: HashMap<String, HashSet<String>> = HashMap::new();
+    for p in &participants {
+        for alias in &p.aliases {
+            alias_owners
+                .entry(alias.to_lowercase())
+                .or_default()
+                .insert(p.owner_key.clone());
+        }
+    }
+
+    let is_unambiguous = |alias: &str| {
+        alias_owners
+            .get(&alias.to_lowercase())
+            .is_some_and(|owners| owners.len() == 1)
+    };
+
+    let mut outbound_candidates = Vec::new();
+    let mut seen_aliases = HashSet::new();
+    let mut prompt_labels = Vec::new();
+
+    for p in &participants {
+        if prompt_labels.len() < MAX_PROMPT_MENTION_PARTICIPANTS
+            && let Some(label) = p
+                .preferred_labels
+                .iter()
+                .find(|alias| is_unambiguous(alias))
+        {
+            prompt_labels.push(label.clone());
+        }
+        for alias in &p.aliases {
+            let key = alias.to_lowercase();
+            if is_unambiguous(alias) && seen_aliases.insert(key) {
+                outbound_candidates.push(OutboundMention {
+                    name: alias.clone(),
+                    handle: p.handle.clone(),
+                });
+            }
+        }
+    }
+
+    Ok(ConversationMentions {
+        prompt_labels,
+        outbound_candidates,
+    })
+}
+
+/// Filter `candidates` down to the mentions that actually appear in `content`.
+pub(crate) fn extract_matched_mentions(
+    content: &str,
+    candidates: &[OutboundMention],
+) -> Vec<OutboundMention> {
+    if candidates.is_empty() || !content.contains('@') {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut matched = Vec::new();
+    for part in split_mentions(content, candidates) {
+        if let OutboundPart::Mention(m) = part {
+            let key = (m.name.to_lowercase(), m.handle.clone());
+            if seen.insert(key) {
+                matched.push(m);
+            }
+        }
+    }
+    matched
+}
 
 fn estimate_tokens(text: &str) -> usize {
     let chars = text.chars().count();
@@ -206,9 +435,10 @@ pub struct InboundReply {
     pub message_id: String,
     pub content: String,
     pub media_paths: Vec<String>,
-    /// Whether a reply carrying generated media asks the channel to quote the original message.
-    /// Always `false` when `media_paths` is empty.
+    /// Whether the channel adapter should quote/reply to the triggering platform message.
     pub reply_to_original: bool,
+    /// Unambiguous `@alias -> platform handle` entries actually used in `content`.
+    pub mentions: Vec<OutboundMention>,
 }
 
 fn message_quote_of(message: &ChatMessageDto) -> MessageQuoteDto {
@@ -286,6 +516,8 @@ impl Brain {
         has_tools: bool,
         has_images: bool,
         has_quotes: bool,
+        mentionable_labels: &[String],
+        allow_reply_mode_directive: bool,
     ) -> String {
         let now_local = Local::now().format("%Y-%m-%d %H:%M (%A)").to_string();
         let mut prompt = String::new();
@@ -339,6 +571,27 @@ impl Brain {
             prompt.push_str(
                 "消息中的「（引用 某人 的消息：…）」表示对方在回复那条历史消息，请结合被引用的内容理解；消息里的 @名字 是在提及某人。\n",
             );
+        }
+        if conv.channel != ChannelKind::Web {
+            if allow_reply_mode_directive {
+                if conv.is_group {
+                    prompt.push_str(
+                        "发送方式说明（系统会自动处理，不要向用户解释这些规则）：\n\
+                         - 若要引用回复当前触发消息，请在回复最开头加 `[[reply]]`；若直接普通发送（不引用），请在最开头加 `[[plain]]`。被明确 @ 或回复时通常用 `[[reply]]`，顺嘴接话或自然延续话题时优先用 `[[plain]]`。\n\
+                         - 需要真实 @ 本群成员时，写 `@成员名`（系统会转为平台原生 @）；已经引用回复对方时通常不必再重复 @ 对方。不要 @ 不在本群的人，未在本群出现过的记忆人物直接叫名字即可。\n",
+                    );
+                } else {
+                    prompt.push_str(
+                        "发送方式说明（系统会自动处理，不要向用户解释这些规则）：\n\
+                         - 私聊默认直接普通发送（可加 `[[plain]]` 或省略）；只有需要明确引用回复当前这条消息时，在回复最开头加 `[[reply]]`。私聊通常不必 @ 对方。\n",
+                    );
+                }
+            }
+            if conv.is_group && !mentionable_labels.is_empty() {
+                prompt.push_str("本群可直接 @ 的成员：");
+                prompt.push_str(&mentionable_labels.join("、"));
+                prompt.push('\n');
+            }
         }
         if !retrieved.prompt_block.is_empty() {
             prompt.push_str(&retrieved.prompt_block);
@@ -447,6 +700,13 @@ impl Brain {
         let messages = build_history_turns(history, conv.is_group, supports_images, &self.media);
         let has_images = messages.iter().any(|turn| !turn.images.is_empty());
 
+        let conv_mentions = resolve_conversation_mentions(
+            &self.db,
+            conv,
+            speaker_handle.map(|h| (speaker_name, h)),
+        )?;
+        let allow_reply_mode_directive = conv.channel != ChannelKind::Web;
+
         let system_prompt = self.compose_system_prompt(
             &soul,
             conv,
@@ -455,9 +715,19 @@ impl Brain {
             !tool_specs.is_empty(),
             has_images,
             has_quotes,
+            &conv_mentions.prompt_labels,
+            allow_reply_mode_directive,
         );
         let answer_only_prompt = self.compose_system_prompt(
-            &soul, conv, policy, &retrieved, false, has_images, has_quotes,
+            &soul,
+            conv,
+            policy,
+            &retrieved,
+            false,
+            has_images,
+            has_quotes,
+            &conv_mentions.prompt_labels,
+            allow_reply_mode_directive,
         );
 
         Ok(PreparedTurn {
@@ -974,24 +1244,46 @@ impl Brain {
             memory_refs: &retrieved.refs,
         };
 
-        let (reply_text, recorded_tools, media_paths) = self
+        let (raw_reply_text, recorded_tools, media_paths) = self
             .run_complete_tool_loop(req, &answer_only_prompt, &tool_ctx, &reply_sink)
             .await?;
+        let (explicit_quote, reply_text) = parse_reply_mode_directive(&raw_reply_text);
         if reply_text.is_empty() && media_paths.is_empty() {
             return Ok(None);
         }
 
+        let reply_to_original = if !media_paths.is_empty() {
+            self.image_reply_quotes_original()
+        } else {
+            explicit_quote.unwrap_or(conv.is_group && inbound.mentioned_or_replied)
+        };
+        let persisted_reply_to = reply_to_original.then(|| message_quote_of(&user_msg));
+
         let bot_msg = self.persist_tool_reply(
-            &reply_sink, &reply_text, &recorded_tools, &media_paths, None, None,
+            &reply_sink,
+            &reply_text,
+            &recorded_tools,
+            &media_paths,
+            persisted_reply_to.as_ref(),
+            None,
         )?;
         let media_paths = self.media.paths_for(&bot_msg.attachments);
-        let reply_to_original = !media_paths.is_empty() && self.image_reply_quotes_original();
+        let conv_mentions = resolve_conversation_mentions(
+            &self.db,
+            &conv,
+            user_msg
+                .sender_handle
+                .as_deref()
+                .map(|h| (resolved_speaker.as_str(), h)),
+        )?;
+        let mentions = extract_matched_mentions(&reply_text, &conv_mentions.outbound_candidates);
 
         Ok(Some(InboundReply {
             message_id: bot_msg.id,
             content: reply_text,
             media_paths,
             reply_to_original,
+            mentions,
         }))
     }
 
@@ -1015,6 +1307,7 @@ impl Brain {
         let tool_specs = self
             .tools
             .enabled_specs_for(&self.db, ToolInvocationSource::Routine);
+        let conv_mentions = resolve_conversation_mentions(&self.db, &conv, None)?;
         let system_prompt = self.compose_system_prompt(
             &soul,
             &conv,
@@ -1023,9 +1316,20 @@ impl Brain {
             !tool_specs.is_empty(),
             false,
             false,
+            &conv_mentions.prompt_labels,
+            false,
         );
-        let answer_only_prompt =
-            self.compose_system_prompt(&soul, &conv, None, &retrieved, false, false, false);
+        let answer_only_prompt = self.compose_system_prompt(
+            &soul,
+            &conv,
+            None,
+            &retrieved,
+            false,
+            false,
+            false,
+            &conv_mentions.prompt_labels,
+            false,
+        );
 
         let trigger_prompt = format!(
             "【定时任务触发：{}】\n请用自然熟人聊天的口吻直接向会话发送一条主动消息，完成以下任务：\n{}\n不要说「好的，我现在执行定时任务」，直接输出发给对方看的内容。",
@@ -3424,5 +3728,210 @@ mod tests {
         assert!(done.expect("web turn should finish").reply_to.is_none());
 
         let _ = std::fs::remove_dir_all(&media_dir);
+    }
+
+    #[test]
+    fn parses_leading_reply_mode_directives_cleanly() {
+        assert_eq!(
+            parse_reply_mode_directive("[[reply]] 收到啦"),
+            (Some(true), "收到啦".to_string())
+        );
+        assert_eq!(
+            parse_reply_mode_directive("  [[PLAIN]]\n哈哈确实"),
+            (Some(false), "哈哈确实".to_string())
+        );
+        assert_eq!(
+            parse_reply_mode_directive("普通内容 [[reply]] 在中间不动"),
+            (None, "普通内容 [[reply]] 在中间不动".to_string())
+        );
+        assert_eq!(
+            parse_reply_mode_directive("[[plain]]   "),
+            (Some(false), String::new())
+        );
+    }
+
+    #[tokio::test]
+    async fn inbound_reply_resolves_reply_mode_and_native_mentions_safely() {
+        let db = Db::open_in_memory().unwrap();
+        // Participant A: archived with memory name, nickname, and platform display name.
+        let p_a = db
+            .create_person("阿强", Some("强哥"), "群友", "爱打桌游", &[])
+            .unwrap();
+        db.link_person_identity(&p_a.id, ChannelKind::Qq, "10001", "群里的阿强")
+            .unwrap();
+
+        // Participant B & C: share the same ambiguous display name "小明", distinct handles.
+        let p_b = db
+            .create_person("小明", Some("明哥"), "群友", "", &[])
+            .unwrap();
+        db.link_person_identity(&p_b.id, ChannelKind::Qq, "10002", "小明A")
+            .unwrap();
+
+        // Person D: exists only in memory (another channel/chat), never spoke in this QQ group.
+        let p_d = db
+            .create_person("小满", Some("满满"), "朋友", "", &[])
+            .unwrap();
+        db.link_person_identity(&p_d.id, ChannelKind::Telegram, "@xiaoman", "小满")
+            .unwrap();
+
+        // Seed existing QQ group participants.
+        let conv = db
+            .upsert_external_conversation(
+                ChannelKind::Qq,
+                "group:999001",
+                "周末开黑群",
+                true,
+                "阿强",
+            )
+            .unwrap();
+        db.append_message_with_attachments(
+            &conv.id,
+            Some("m1"),
+            "user",
+            "小明",
+            Some("10002"),
+            "我先到了",
+            &[],
+            None,
+        )
+        .unwrap();
+        db.append_message_with_attachments(
+            &conv.id,
+            Some("m2"),
+            "user",
+            "小明",
+            Some("10003"),
+            "我也到了",
+            &[],
+            None,
+        )
+        .unwrap();
+        // Set group policy to Active so non-mentioned message also triggers a reply.
+        db.update_chat_policy(&crate::types::UpdateChatPolicyRequest {
+            channel: ChannelKind::Qq,
+            external_id: "group:999001".to_string(),
+            is_group: true,
+            reply_mode: crate::types::ChatReplyMode::Active,
+            cooldown_seconds: 0,
+            daily_proactive_limit: 50,
+            quiet_hours_start: None,
+            quiet_hours_end: None,
+            trigger_keywords: None,
+            enable_memory_digest: Some(false),
+            reply_length: None,
+            allow_tools: None,
+            allow_image_gen: None,
+            allow_routine_tools: None,
+            allow_cross_chat_memory: None,
+            context_history_limit: None,
+            custom_instruction: None,
+        })
+        .unwrap();
+
+        let gateway = Arc::new(RecordingGateway::new(vec![
+            // Turn 1: explicit [[plain]] on mentioned group msg + @memory_name, @nickname, @ambiguous, @outsider
+            complete_text("[[plain]] 找 @阿强 和 @强哥，顺便问下 @小明 和 @小满"),
+            // Turn 2: unmentioned group chime-in without tag defaults to plain (no quote)
+            complete_text("哈哈笑死，叫上 @群里的阿强 一起"),
+            // Turn 3: unmentioned group chime-in with explicit [[reply]] quotes triggering msg
+            complete_text("[[reply]] @明哥 说的对"),
+        ]));
+        let brain = Brain::new(
+            db.clone(),
+            gateway.clone(),
+            ToolRegistry::new(),
+            MediaStore::open(std::env::temp_dir().join("bebot-mention-test"), db.clone()),
+        );
+
+        let group_msg = |ext_id: &str, text: &str, mentioned: bool| InboundMessage {
+            received_at: chrono::Utc::now(),
+            channel: ChannelKind::Qq,
+            channel_account_id: None,
+            external_chat_id: "group:999001".to_string(),
+            chat_title: "周末开黑群".to_string(),
+            is_group: true,
+            external_message_id: Some(ext_id.to_string()),
+            sender_name: "群里的阿强".to_string(),
+            sender_handle: Some("10001".to_string()),
+            content: text.to_string(),
+            attachments: Vec::new(),
+            mentioned_or_replied: mentioned,
+            reply_to: None,
+        };
+
+        // Turn 1: [[plain]] overrides mentioned group default; resolves @阿强 and @强哥,
+        // ignores ambiguous @小明 and non-participant @小满.
+        let r1 = brain
+            .handle_inbound(group_msg("m3", "@BeBot 叫一下大家", true))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.content, "找 @阿强 和 @强哥，顺便问下 @小明 和 @小满");
+        assert!(!r1.reply_to_original, "[[plain]] disables quoting even when mentioned");
+        assert!(
+            r1.mentions.contains(&OutboundMention {
+                name: "阿强".to_string(),
+                handle: "10001".to_string(),
+            })
+        );
+        assert!(
+            r1.mentions.contains(&OutboundMention {
+                name: "强哥".to_string(),
+                handle: "10001".to_string(),
+            })
+        );
+        assert!(
+            !r1.mentions.iter().any(|m| m.name == "小明"),
+            "ambiguous same-name participants must never be guessed"
+        );
+        assert!(
+            !r1.mentions.iter().any(|m| m.name == "小满"),
+            "people only in cross-chat memory must not resolve as group mentions"
+        );
+        let stored1 = db.list_messages(&conv.id, 10).unwrap().pop().unwrap();
+        assert!(stored1.reply_to.is_none());
+
+        // Turn 2: unmentioned group chime-in without directive defaults to plain send,
+        // and resolves platform display_name alias `@群里的阿强`.
+        let r2 = brain
+            .handle_inbound(group_msg("m4", "今晚开黑吗", false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!r2.reply_to_original, "casual group chime-in defaults to plain");
+        assert_eq!(
+            r2.mentions,
+            vec![OutboundMention {
+                name: "群里的阿强".to_string(),
+                handle: "10001".to_string(),
+            }]
+        );
+
+        // Turn 3: explicit [[reply]] quotes triggering msg and persists reply_to snapshot;
+        // resolves unambiguous nickname `@明哥` of one of the two 小明s.
+        let r3 = brain
+            .handle_inbound(group_msg("m5", "我觉得行", false))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r3.reply_to_original, "[[reply]] quotes the triggering message");
+        assert_eq!(r3.content, "@明哥 说的对");
+        assert_eq!(
+            r3.mentions,
+            vec![OutboundMention {
+                name: "明哥".to_string(),
+                handle: "10002".to_string(),
+            }]
+        );
+        let stored3 = db.list_messages(&conv.id, 10).unwrap().pop().unwrap();
+        assert_eq!(stored3.reply_to.as_ref().map(|q| q.snippet.as_str()), Some("我觉得行"));
+
+        // Prompt includes delivery mode instructions and only unambiguous group members.
+        let reqs = gateway.requests.lock().unwrap();
+        assert!(reqs[0].system_prompt.contains("[[reply]]"));
+        assert!(reqs[0].system_prompt.contains("[[plain]]"));
+        assert!(reqs[0].system_prompt.contains("本群可直接 @ 的成员："));
+        assert!(reqs[0].system_prompt.contains("阿强"));
+        assert!(!reqs[0].system_prompt.contains("本群可直接 @ 的成员：小满"));
     }
 }

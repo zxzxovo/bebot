@@ -911,6 +911,34 @@ impl Db {
         })
     }
 
+    /// Distinct user sender `(sender_name, sender_handle)` pairs in a conversation, ordered from
+    /// most recently active to oldest so bot @-mention resolution prefers current handles/names.
+    pub fn list_recent_conversation_sender_identities(
+        &self,
+        conversation_id: &str,
+    ) -> AppResult<Vec<(String, String)>> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT sender_name, sender_handle
+                 FROM messages
+                 WHERE conversation_id = ?1
+                   AND sender_role = 'user'
+                   AND sender_handle IS NOT NULL
+                   AND trim(sender_handle) <> ''
+                 GROUP BY sender_name, sender_handle
+                 ORDER BY MAX(created_at) DESC, MAX(rowid) DESC",
+            )?;
+            let rows = stmt.query_map(params![conversation_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     /// Distinct senders mapped to their latest non-empty handle, in first-seen order.
     #[cfg(test)]
     pub fn list_conversation_sender_handles(

@@ -245,9 +245,15 @@ async fn deliver_routine_message(
     if conv.channel == ChannelKind::Web {
         return (RoutineRunResult::Ok, None);
     }
-    let Some(external_chat_id) = conv.external_id else {
+    let Some(external_chat_id) = conv.external_id.clone() else {
         return (RoutineRunResult::Ok, None);
     };
+
+    let mentions = crate::core::resolve_conversation_mentions(db, &conv, None)
+        .map(|resolved| {
+            crate::core::extract_matched_mentions(&msg.content, &resolved.outbound_candidates)
+        })
+        .unwrap_or_default();
 
     let outcome = channels
         .send_external(
@@ -258,7 +264,7 @@ async fn deliver_routine_message(
                 reply_to_message_id: None,
                 content: msg.content.clone(),
                 media_paths,
-                mentions: Vec::new(),
+                mentions,
             },
         )
         .await;

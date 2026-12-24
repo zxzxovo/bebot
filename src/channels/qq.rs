@@ -1065,23 +1065,16 @@ impl OneBotSession {
         match reply {
             Ok(Some(reply)) => {
                 let reply_msg_id = reply.message_id.clone();
-                // Text-only replies keep quoting in groups as before; image-carrying replies
-                // follow the image tool's "reply to original message" setting.
-                let quote_original = if reply.media_paths.is_empty() {
-                    event.is_group
-                } else {
-                    reply.reply_to_original
-                };
                 let outbound = OutboundMessage {
                     external_chat_id: event.external_chat_id,
-                    reply_to_message_id: if quote_original {
+                    reply_to_message_id: if reply.reply_to_original {
                         event.external_message_id
                     } else {
                         None
                     },
                     content: reply.content,
                     media_paths: reply.media_paths,
-                    mentions: Vec::new(),
+                    mentions: reply.mentions,
                 };
                 let outcome = self.hub.send(outbound).await;
                 record_delivery(&self.db, &reply_msg_id, &self.account_id, "QQ", &outcome);

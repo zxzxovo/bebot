@@ -36,6 +36,10 @@ pub enum OutboundPart {
     Mention(OutboundMention),
 }
 
+fn is_ascii_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
 /// Split message text into plain-text and @mention parts by matching `@名字` tokens against
 /// known participants (longest name wins so `@小明同学` beats `@小明`). Unknown `@...` stays text.
 pub fn split_mentions(content: &str, mentions: &[OutboundMention]) -> Vec<OutboundPart> {
@@ -50,8 +54,27 @@ pub fn split_mentions(content: &str, mentions: &[OutboundMention]) -> Vec<Outbou
     let mut idx = 0usize;
     while idx < content.len() {
         let rest = &content[idx..];
-        if let Some(after_at) = rest.strip_prefix('@')
-            && let Some(mention) = candidates.iter().find(|m| after_at.starts_with(&m.name))
+        let prev_is_email_local = content[..idx]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+        if !prev_is_email_local
+            && let Some(after_at) = rest.strip_prefix('@')
+            && let Some(mention) = candidates.iter().find(|m| {
+                let Some(prefix) = after_at.get(..m.name.len()) else {
+                    return false;
+                };
+                if !prefix.eq_ignore_ascii_case(&m.name) {
+                    return false;
+                }
+                if m.name.chars().next_back().is_some_and(is_ascii_word_char) {
+                    let after_name = &after_at[m.name.len()..];
+                    if after_name.chars().next().is_some_and(is_ascii_word_char) {
+                        return false;
+                    }
+                }
+                true
+            })
         {
             if idx > text_start {
                 parts.push(OutboundPart::Text(content[text_start..idx].to_string()));
@@ -204,5 +227,27 @@ mod tests {
             ]
         );
         assert!(split_mentions("", &candidates).is_empty());
+    }
+
+    #[test]
+    fn split_mentions_skips_emails_and_partial_ascii_words() {
+        let candidates = vec![mention("bob", "1001"), mention("阿强", "1002")];
+        // Email address with matching domain prefix must stay plain text.
+        assert_eq!(
+            split_mentions("发邮件给 user@bob.com 找@阿强", &candidates),
+            vec![
+                OutboundPart::Text("发邮件给 user@bob.com 找".to_string()),
+                OutboundPart::Mention(mention("阿强", "1002")),
+            ]
+        );
+        // `@bob` must not match inside `@bobby`, while ASCII case-insensitive `@Bob` matches.
+        assert_eq!(
+            split_mentions("不是 @bobby 是 @Bob 呀", &candidates),
+            vec![
+                OutboundPart::Text("不是 @bobby 是 ".to_string()),
+                OutboundPart::Mention(mention("bob", "1001")),
+                OutboundPart::Text(" 呀".to_string()),
+            ]
+        );
     }
 }
