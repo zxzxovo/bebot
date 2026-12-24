@@ -1414,6 +1414,30 @@ pub struct ChangePasswordRequest {
     pub new_password: String,
 }
 
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UpdateCheckDto {
+    pub current_version: String,
+    pub latest_version: String,
+    pub has_update: bool,
+    pub release_url: String,
+    pub published_at: Option<String>,
+    pub notes: String,
+    pub asset_name: Option<String>,
+    pub can_auto_update: bool,
+    pub auto_update_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct UpdateApplyResponse {
+    pub updated_to: String,
+    pub restarted: bool,
+    pub message: String,
+}
+
 pub fn mask_secret(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1518,5 +1542,7 @@ mod tests {
         RestoreConfirmRequest::export().unwrap();
         RestoreStatusDto::export().unwrap();
         ChangePasswordRequest::export().unwrap();
+        UpdateCheckDto::export().unwrap();
+        UpdateApplyResponse::export().unwrap();
     }
 }

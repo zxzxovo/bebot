@@ -5,12 +5,13 @@ set -euo pipefail
 #
 # 用法示例：
 #   curl -fsSL https://raw.githubusercontent.com/zxzxovo/bebot/main/deploy/install.sh | sudo bash
-#   sudo bash deploy/install.sh --version v0.1.1           # 从 GitHub Releases 下载指定版本
+#   sudo bash deploy/install.sh --version v0.1.2           # 从 GitHub Releases 下载指定版本
 #   sudo bash deploy/install.sh --from-source              # 仓库目录内从源码构建并安装
 #   sudo bash deploy/install.sh --binary ./be_bot          # 安装已构建好的二进制
 #   sudo bash deploy/install.sh --uninstall                # 卸载服务与二进制（保留数据目录）
 
-INSTALL_BIN="/usr/local/bin/bebot"
+INSTALL_BIN="/var/lib/bebot/bin/bebot"
+SYMLINK_BIN="/usr/local/bin/bebot"
 SERVICE_FILE="/etc/systemd/system/bebot.service"
 ENV_DIR="/etc/bebot"
 ENV_FILE="${ENV_DIR}/bebot.env"
@@ -34,7 +35,7 @@ BeBot Linux 安装与 systemd 注册脚本
   --binary <path>     安装指定的已编译二进制文件
   --from-source       在当前仓库目录使用 bun + cargo 编译 release 二进制后安装
   --repo <owner/repo> 指定 GitHub 仓库（默认 zxzxovo/bebot，也可用环境变量 BEBOT_REPO）
-  --version <tag>     指定 Release 版本（默认 latest，例如 v0.1.1）
+  --version <tag>     指定 Release 版本（默认 latest，例如 v0.1.2）
   --host <addr>       首次初始化写入的监听地址（默认 0.0.0.0）
   --port <port>       首次初始化写入的监听端口（默认 3000）
   --uninstall         停止并移除 systemd 服务与二进制（保留 /var/lib/bebot 数据）
@@ -93,7 +94,7 @@ if [[ "${UNINSTALL}" -eq 1 ]]; then
   if command -v systemctl >/dev/null 2>&1; then
     systemctl disable --now bebot 2>/dev/null || true
   fi
-  rm -f "${SERVICE_FILE}" "${INSTALL_BIN}"
+  rm -f "${SERVICE_FILE}" "${INSTALL_BIN}" "${SYMLINK_BIN}"
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
   fi
@@ -187,7 +188,7 @@ echo "==> 创建系统用户与目录"
 if ! id -u "${SERVICE_USER}" >/dev/null 2>&1; then
   useradd --system --home-dir "${DATA_DIR}" --shell /usr/sbin/nologin "${SERVICE_USER}"
 fi
-mkdir -p "${DATA_DIR}" "${ENV_DIR}"
+mkdir -p "${DATA_DIR}/bin" "${ENV_DIR}"
 chown -R "${SERVICE_USER}:${SERVICE_USER}" "${DATA_DIR}"
 chmod 750 "${DATA_DIR}"
 
@@ -210,7 +211,8 @@ echo "==> 安装二进制到 ${INSTALL_BIN}"
 if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet bebot 2>/dev/null; then
   systemctl stop bebot
 fi
-install -m 755 "${SRC_BIN}" "${INSTALL_BIN}"
+install -o "${SERVICE_USER}" -g "${SERVICE_USER}" -m 755 "${SRC_BIN}" "${INSTALL_BIN}"
+ln -sf "${INSTALL_BIN}" "${SYMLINK_BIN}"
 
 echo "==> 安装 systemd 服务 (${SERVICE_FILE})"
 if [[ -f "${SCRIPT_DIR}/bebot.service" ]]; then
@@ -228,9 +230,9 @@ User=bebot
 Group=bebot
 WorkingDirectory=/var/lib/bebot
 EnvironmentFile=-/etc/bebot/bebot.env
-ExecStart=/usr/local/bin/bebot
-Restart=on-failure
-RestartSec=5
+ExecStart=/var/lib/bebot/bin/bebot
+Restart=always
+RestartSec=3
 TimeoutStopSec=15
 
 NoNewPrivileges=true

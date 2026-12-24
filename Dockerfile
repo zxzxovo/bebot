@@ -26,6 +26,7 @@ COPY --from=rust-builder /app/target/release/be_bot /usr/local/bin/bebot
 ENV BEBOT_HOST=0.0.0.0 \
     BEBOT_PORT=3000 \
     BEBOT_DB_PATH=/data/bebot.db \
+    BEBOT_IN_DOCKER=1 \
     RUST_LOG=info,be_bot=info
 
 EXPOSE 3000

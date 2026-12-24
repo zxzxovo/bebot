@@ -191,6 +191,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/media/{filename}", get(soul::get_media))
         // System (Phase 4 / M3)
         .route("/system/status", get(system::get_status))
+        .route("/system/update/check", get(system::check_update))
+        .route("/system/update/apply", post(system::apply_update))
         .merge(transfer::routes())
         .route("/system/password", post(system::change_password));
 

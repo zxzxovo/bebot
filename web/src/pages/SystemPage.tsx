@@ -1,5 +1,11 @@
-import { useState } from 'react'
-import { KeyRound, RotateCw } from '@/components/icons'
+import { useEffect, useRef, useState } from 'react'
+import {
+  ArrowUp,
+  CircleCheck,
+  KeyRound,
+  LoaderCircle,
+  RotateCw,
+} from '@/components/icons'
 import { toast } from 'sonner'
 import { InfoTip } from '@/components/InfoTip'
 import { PageShell } from '@/components/layout/PageShell'
@@ -15,9 +21,14 @@ import {
 import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
+import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
 import { SessionTokens } from '@/lib/sessionTokens'
-import type { ChangePasswordRequest, SystemStatusDto } from '@/types/domain'
+import type {
+  ChangePasswordRequest,
+  SystemStatusDto,
+  UpdateCheckDto,
+} from '@/types/domain'
 import { SystemMigration } from './SystemMigration'
 
 const PW_DIALOG = 'dialog:admin-password'
@@ -35,6 +46,85 @@ export function SystemPage({
 }: SystemPageProps) {
   const [refreshing, setRefreshing] = useState(false)
   const [logFilter, setLogFilter] = useState<'all' | 'issues'>('all')
+
+  const [checkingUpdate, setCheckingUpdate] = useState(false)
+  const [applyingUpdate, setApplyingUpdate] = useState(false)
+  const [restartingAfterUpdate, setRestartingAfterUpdate] = useState(false)
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckDto | null>(null)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
+
+  const handleCheckUpdate = async () => {
+    if (checkingUpdate || applyingUpdate || restartingAfterUpdate) return
+    setCheckingUpdate(true)
+    try {
+      const info = await api.checkSystemUpdate()
+      if (!mountedRef.current) return
+      setUpdateInfo(info)
+      if (!info.hasUpdate) {
+        toast.success(`当前已是最新版本 v${info.currentVersion}`)
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        toast.error(err instanceof Error ? err.message : '检查更新失败')
+      }
+    } finally {
+      if (mountedRef.current) setCheckingUpdate(false)
+    }
+  }
+
+  const waitForRestartAndReload = async () => {
+    const deadline = Date.now() + 45_000
+    // Give the server a moment to begin graceful shutdown before polling.
+    await new Promise((resolve) => window.setTimeout(resolve, 2000))
+    while (mountedRef.current && Date.now() < deadline) {
+      try {
+        const resp = await fetch('/api/auth/me', {
+          credentials: 'same-origin',
+          cache: 'no-store',
+        })
+        if (resp.ok) {
+          window.location.reload()
+          return
+        }
+      } catch {
+        // Server is still restarting.
+      }
+      await new Promise((resolve) => window.setTimeout(resolve, 1500))
+    }
+    if (mountedRef.current) {
+      setRestartingAfterUpdate(false)
+      toast.info('服务重启耗时较长，请稍后手动刷新页面。')
+    }
+  }
+
+  const handleApplyUpdate = async () => {
+    if (applyingUpdate || restartingAfterUpdate || !updateInfo?.canAutoUpdate) return
+    setApplyingUpdate(true)
+    try {
+      const res = await api.applySystemUpdate()
+      if (!mountedRef.current) return
+      toast.success(res.message)
+      if (res.restarted) {
+        setRestartingAfterUpdate(true)
+        void waitForRestartAndReload()
+      } else {
+        setUpdateInfo(null)
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        toast.error(err instanceof Error ? err.message : '自动更新失败')
+      }
+    } finally {
+      if (mountedRef.current) setApplyingUpdate(false)
+    }
+  }
 
   const [pwDialogOpen, setPwDialogOpen] = useState(false)
   const [currentPassword, setCurrentPassword] = useState('')
@@ -147,8 +237,33 @@ export function SystemPage({
                 <div className="flex items-center gap-2">
                   <span className="size-2 rounded-full bg-status-ok" />
                   <span className="text-sm font-medium text-foreground">
-                    BeBot v{status?.version ?? '0.1.0'}
+                    BeBot v{status?.version ?? '0.1.2'}
                   </span>
+                  {updateInfo && !updateInfo.hasUpdate && (
+                    <Badge
+                      variant="secondary"
+                      className="h-5 gap-1 rounded px-1.5 text-[11px] font-normal text-muted-foreground"
+                    >
+                      <CircleCheck className="size-3 text-status-ok" />
+                      已是最新
+                    </Badge>
+                  )}
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="xs"
+                    className="text-muted-foreground hover:text-foreground"
+                    disabled={checkingUpdate || applyingUpdate || restartingAfterUpdate}
+                    onClick={() => void handleCheckUpdate()}
+                  >
+                    {checkingUpdate && (
+                      <LoaderCircle
+                        className="animate-spin"
+                        data-icon="inline-start"
+                      />
+                    )}
+                    {checkingUpdate ? '检查中…' : '检查更新'}
+                  </Button>
                 </div>
                 <span className="text-muted-foreground">
                   已运行{' '}
@@ -177,6 +292,66 @@ export function SystemPage({
                 · 定时 {status?.routinesCount ?? 0}
               </span>
             </div>
+
+            {updateInfo?.hasUpdate && (
+              <div className="flex flex-col gap-2.5 bg-muted/25 px-5 py-3 text-xs sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      发现新版本 v{updateInfo.latestVersion}
+                    </span>
+                    <a
+                      href={updateInfo.releaseUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                    >
+                      查看更新说明
+                    </a>
+                  </div>
+                  {!updateInfo.canAutoUpdate && updateInfo.autoUpdateReason && (
+                    <span className="text-muted-foreground">
+                      {updateInfo.autoUpdateReason}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  {updateInfo.canAutoUpdate ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={applyingUpdate || restartingAfterUpdate}
+                      onClick={() => void handleApplyUpdate()}
+                    >
+                      {applyingUpdate || restartingAfterUpdate ? (
+                        <LoaderCircle
+                          className="animate-spin"
+                          data-icon="inline-start"
+                        />
+                      ) : (
+                        <ArrowUp data-icon="inline-start" />
+                      )}
+                      {restartingAfterUpdate
+                        ? '重启中…'
+                        : applyingUpdate
+                          ? '下载更新中…'
+                          : '立即更新并重启'}
+                    </Button>
+                  ) : (
+                    <Button asChild variant="outline" size="sm">
+                      <a
+                        href={updateInfo.releaseUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        前往下载
+                      </a>
+                    </Button>
+                  )}
+                </div>
+              </div>
+            )}
 
             {status?.channels.map((ch, idx) => {
               const online = ch.enabled && ch.status === 'connected'

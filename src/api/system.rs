@@ -10,7 +10,11 @@ use crate::auth::{self, AuthSession};
 use crate::db::format_display_time;
 use crate::error::AppResult;
 use crate::log_store::format_uptime;
-use crate::types::{ChangePasswordRequest, ChannelStatusSummaryDto, SystemStatusDto};
+use crate::types::{
+    ChangePasswordRequest, ChannelStatusSummaryDto, SystemStatusDto, UpdateApplyResponse,
+    UpdateCheckDto,
+};
+use crate::updater;
 
 pub async fn get_status(
     _auth: AuthSession,
@@ -67,6 +71,22 @@ pub async fn change_password(
     let fresh_cookie = auth::issue_session_cookie(&state.db)?;
     tracing::info!("admin password updated and previous sessions revoked");
     Ok((jar.add(fresh_cookie), Json(json!({ "ok": true }))))
+}
+
+pub async fn check_update(
+    _auth: AuthSession,
+    State(state): State<AppState>,
+) -> AppResult<Json<UpdateCheckDto>> {
+    let dto = updater::check_for_update(&state.http_client).await?;
+    Ok(Json(dto))
+}
+
+pub async fn apply_update(
+    _auth: AuthSession,
+    State(state): State<AppState>,
+) -> AppResult<Json<UpdateApplyResponse>> {
+    let resp = updater::apply_latest_update(&state.http_client).await?;
+    Ok(Json(resp))
 }
 
 fn format_bytes(bytes: u64) -> String {

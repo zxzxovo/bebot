@@ -33,7 +33,7 @@ docker compose up -d --build
 curl -fsSL https://raw.githubusercontent.com/zxzxovo/bebot/main/deploy/install.sh | sudo bash
 
 # 2) 或指定版本下载安装
-curl -fsSL https://raw.githubusercontent.com/zxzxovo/bebot/main/deploy/install.sh | sudo bash -s -- --version v0.1.1
+curl -fsSL https://raw.githubusercontent.com/zxzxovo/bebot/main/deploy/install.sh | sudo bash -s -- --version v0.1.2
 
 # 3) 或在源码目录编译并安装（需本机已安装 bun 与 rust/cargo）
 sudo bash deploy/install.sh --from-source

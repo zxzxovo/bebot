@@ -10,10 +10,14 @@ mod tools;
 mod transfer;
 mod transfer_media;
 mod types;
+mod updater;
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use tokio_util::sync::CancellationToken;
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
@@ -122,6 +126,8 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // Do not bridge dependency `log` records; WebSocket crates log raw handshakes and frames.
     tracing::subscriber::set_global_default(subscriber).expect("failed to initialize logging");
 
+    updater::cleanup_old_binary();
+
     let port: u16 = std::env::var("BEBOT_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -172,6 +178,10 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         http_client,
     };
 
+    let shutdown = CancellationToken::new();
+    let restart_requested = Arc::new(AtomicBool::new(false));
+    updater::register_shutdown_hook(shutdown.clone(), restart_requested.clone());
+
     let app = api::build_router(state);
     let addr = listener.local_addr()?;
 
@@ -182,7 +192,10 @@ async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown.cancelled_owned())
         .await
         .expect("server exited unexpectedly");
+
+    updater::finish_restart_if_requested(&restart_requested);
     Ok(())
 }

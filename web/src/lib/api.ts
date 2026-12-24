@@ -41,6 +41,8 @@ import type { StreamToolEvent } from '@/types/generated/StreamToolEvent'
 import type { SystemStatusDto } from '@/types/generated/SystemStatusDto'
 import type { ToolSettingDto } from '@/types/generated/ToolSettingDto'
 import type { TriggerMemoryDigestResponse } from '@/types/generated/TriggerMemoryDigestResponse'
+import type { UpdateApplyResponse } from '@/types/generated/UpdateApplyResponse'
+import type { UpdateCheckDto } from '@/types/generated/UpdateCheckDto'
 import type { UpdateChannelRequest } from '@/types/generated/UpdateChannelRequest'
 import type { UpdateChatAccessConfigRequest } from '@/types/generated/UpdateChatAccessConfigRequest'
 import type { UpdateChatPolicyRequest } from '@/types/generated/UpdateChatPolicyRequest'
@@ -402,6 +404,12 @@ export const api = {
 
   // System
   getSystemStatus: () => requestJson<SystemStatusDto>('/api/system/status'),
+  checkSystemUpdate: () =>
+    requestJson<UpdateCheckDto>('/api/system/update/check', { cache: 'no-store' }),
+  applySystemUpdate: () =>
+    requestJson<UpdateApplyResponse>('/api/system/update/apply', {
+      method: 'POST',
+    }),
   getRestoreStatus: (signal?: AbortSignal) =>
     requestJson<RestoreStatusDto>('/api/system/restore/status', { signal, cache: 'no-store' }),
   previewRestore: (file: File) =>
