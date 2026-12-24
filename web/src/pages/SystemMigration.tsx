@@ -10,7 +10,7 @@ import {
 import { InfoTip } from '@/components/InfoTip'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Field, FieldDescription, FieldGroup, FieldLabel } from '@/components/ui/field'
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
 import { ApiError, api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -256,18 +256,19 @@ export function SystemMigration() {
 
   const pending = status?.pendingId != null
   const blocked = busy !== null || status === null
+  const hasStatusNotice = Boolean(loading || !status || pending || status?.lastBackup || notice)
 
   return (
     <>
       {/* Row 1: Backup Export */}
-      <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex min-w-0 flex-col gap-1">
+      <div className="flex flex-col gap-3 px-5 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 flex-col gap-0.5">
           <div className="flex items-center gap-1.5">
             <h3 className="text-sm font-medium text-foreground">下载备份</h3>
             <InfoTip content=".db 仅含 SQLite 数据库；.bebot 迁移包额外打包已引用的媒体图片（上限 1 GiB），适合跨服务器完整迁移。" />
           </div>
-          <p className="text-xs leading-relaxed text-muted-foreground">
-            备份含聊天记录、配置与凭据，请妥善保管不要分享，仅在本机或可信 HTTPS 连接中传输。
+          <p className="text-xs text-muted-foreground">
+            含凭据与聊天记录，请不要分享，仅在可信 HTTPS 连接中传输。
           </p>
         </div>
 
@@ -299,94 +300,158 @@ export function SystemMigration() {
 
       {/* Row 2: Cold-Start Restore */}
       <div
-        className="flex flex-col gap-3.5 px-5 py-4"
+        className="flex flex-col gap-3 px-5 py-3.5"
         aria-labelledby="restore-title"
         role="region"
       >
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <h3 id="restore-title" className="text-sm font-medium text-foreground">
-              从备份恢复
-            </h3>
-            <InfoTip content="确认导入后不会在运行中热替换，而是在下次启动 BeBot 时原子切换，并自动在同目录保留一份旧库回退快照。" />
-            {pending && (
-              <Badge
-                variant="secondary"
-                className="h-5 gap-1 rounded bg-status-warn-surface px-1.5 text-[11px] font-normal text-status-warn"
-              >
-                <Clock className="size-3" />
-                等待重启生效
-              </Badge>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex min-w-0 flex-col gap-0.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <h3 id="restore-title" className="text-sm font-medium text-foreground">
+                从备份恢复
+              </h3>
+              <InfoTip content="支持系统页导出的 .db 与 .bebot（最大 1 GiB），请勿直接复制运行中的数据库文件。确认导入后在下次重启时原子覆盖当前数据，并在同目录自动保留旧库回退快照。" />
+              {pending && (
+                <Badge
+                  variant="secondary"
+                  className="h-5 gap-1 rounded bg-status-warn-surface px-1.5 text-[11px] font-normal text-status-warn"
+                >
+                  <Clock className="size-3" />
+                  等待重启生效
+                </Badge>
+              )}
+            </div>
+            {!pending && !preview && (
+              <p className="text-xs text-muted-foreground">
+                上传 .db 或 .bebot 校验，确认后于下次重启生效。
+              </p>
             )}
           </div>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            className="min-h-11 text-muted-foreground hover:text-foreground sm:min-h-0"
-            disabled={loading || busy !== null}
-            onClick={() => {
-              if (passwordInput.current) passwordInput.current.value = ''
-              void run('refresh', refreshStatus)
-            }}
-          >
-            <RotateCw
-              className={cn(busy === 'refresh' && 'animate-spin')}
-              data-icon="inline-start"
-            />
-            {busy === 'refresh' ? '刷新中…' : '刷新恢复状态'}
-          </Button>
-        </div>
 
-        <p className="text-xs leading-relaxed text-muted-foreground">
-          仅导入自己可信的备份。确认后将在下次重启时覆盖当前服务器数据（不是合并），当前管理员密码会保留。{RESTART_GUIDANCE}
-        </p>
-
-        {/* Status / Alert Surfaces */}
-        <div role="status" className="flex flex-col gap-2 text-xs">
-          {loading ? (
-            <p className="text-muted-foreground">正在读取恢复状态…</p>
-          ) : !status ? (
-            <p className="text-muted-foreground">恢复状态未知，刷新后可继续。</p>
-          ) : pending ? (
-            <div className="flex flex-col gap-2.5 rounded-lg border border-status-warn/30 bg-status-warn-surface/60 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-start gap-2 text-foreground">
-                <Clock className="mt-0.5 size-3.5 shrink-0 text-status-warn" />
-                <span className="leading-relaxed font-medium">
-                  恢复已安排，等待重启。请手动重启 BeBot 服务；重启前可以取消。
-                </span>
-              </div>
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                className="min-h-11 shrink-0 bg-background sm:min-h-0"
-                disabled={blocked}
-                onClick={() => void handleCancel()}
+          <div className="flex min-w-0 flex-col gap-2 sm:shrink-0 sm:flex-row sm:items-center">
+            {!pending && !preview && (
+              <form
+                className="flex min-w-0 flex-col gap-2 sm:flex-row sm:items-center"
+                onSubmit={(event) => void handlePreview(event)}
               >
-                {busy === 'cancel' ? '取消中…' : '取消等待重启的恢复'}
-              </Button>
-            </div>
-          ) : null}
+                <label htmlFor="restore-file" className="sr-only">
+                  选择备份文件
+                </label>
+                <Input
+                  id="restore-file"
+                  ref={fileInput}
+                  type="file"
+                  accept=".db,.bebot"
+                  className="min-h-11 min-w-0 max-w-full bg-background text-xs file:mr-2.5 file:rounded-md file:border-0 file:bg-secondary file:px-2 file:py-0.5 file:text-xs file:font-medium file:text-secondary-foreground sm:h-7 sm:min-h-0 sm:w-52"
+                  disabled={blocked}
+                  onChange={(event) => {
+                    const selected = event.currentTarget.files?.[0] ?? null
+                    setError('')
+                    setNotice('')
+                    if (
+                      selected &&
+                      (!/\.(db|bebot)$/i.test(selected.name) ||
+                        selected.size === 0 ||
+                        selected.size > MAX_BACKUP_BYTES)
+                    ) {
+                      setError(
+                        selected.size > MAX_BACKUP_BYTES
+                          ? '备份文件不能超过 1 GiB。'
+                          : '请选择非空的 .db 或 .bebot 备份。'
+                      )
+                      event.currentTarget.value = ''
+                      setFile(null)
+                    } else {
+                      setFile(selected)
+                    }
+                  }}
+                />
+                <Button
+                  type="submit"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11 shrink-0 sm:min-h-0"
+                  disabled={blocked || !file}
+                >
+                  {busy === 'preview' && (
+                    <LoaderCircle
+                      className="animate-spin"
+                      data-icon="inline-start"
+                    />
+                  )}
+                  {busy === 'preview' ? '校验中…' : '上传并校验'}
+                </Button>
+              </form>
+            )}
 
-          {status?.lastBackup && (
-            <div className="flex items-start gap-2 rounded-lg border border-border-subtle bg-muted/35 px-3 py-2 text-muted-foreground">
-              <CircleCheck className="mt-0.5 size-3.5 shrink-0 text-status-ok" />
-              <p className="min-w-0 leading-relaxed">
-                最近一次导入成功。导入前的旧库回退快照与数据库位于同一目录：
-                <code className="ml-1 font-mono text-[11px] break-all text-foreground">
-                  {status.lastBackup}
-                </code>
-              </p>
-            </div>
-          )}
-
-          {notice && (
-            <div className="rounded-lg border border-border-subtle bg-muted/35 px-3 py-2 text-foreground">
-              {notice}
-            </div>
-          )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-sm"
+              aria-label="刷新恢复状态"
+              title="刷新恢复状态"
+              className="min-h-11 w-full shrink-0 text-muted-foreground hover:text-foreground sm:min-h-0 sm:w-7"
+              disabled={loading || busy !== null}
+              onClick={() => {
+                if (passwordInput.current) passwordInput.current.value = ''
+                void run('refresh', refreshStatus)
+              }}
+            >
+              <RotateCw className={cn(busy === 'refresh' && 'animate-spin')} />
+            </Button>
+          </div>
         </div>
+
+        {/* Status / Alert Surfaces (progressive: only rendered when active) */}
+        {hasStatusNotice && (
+          <div role="status" className="flex flex-col gap-2 text-xs">
+            {loading ? (
+              <p className="text-muted-foreground">正在读取恢复状态…</p>
+            ) : !status ? (
+              <p className="text-muted-foreground">恢复状态未知，刷新后可继续。</p>
+            ) : pending ? (
+              <div className="flex flex-col gap-2.5 rounded-lg border border-status-warn/30 bg-status-warn-surface/60 px-3.5 py-3 sm:flex-row sm:items-start sm:justify-between">
+                <div className="flex min-w-0 items-start gap-2">
+                  <Clock className="mt-0.5 size-3.5 shrink-0 text-status-warn" />
+                  <div className="flex min-w-0 flex-col gap-1 leading-relaxed">
+                    <span className="font-medium text-foreground">
+                      恢复已安排，等待重启。请手动重启 BeBot 服务；重启前可以取消。
+                    </span>
+                    <span className="text-muted-foreground">{RESTART_GUIDANCE}</span>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11 shrink-0 bg-background sm:min-h-0"
+                  disabled={blocked}
+                  onClick={() => void handleCancel()}
+                >
+                  {busy === 'cancel' ? '取消中…' : '取消等待重启的恢复'}
+                </Button>
+              </div>
+            ) : null}
+
+            {status?.lastBackup && (
+              <div className="flex items-start gap-2 rounded-lg border border-border-subtle bg-muted/35 px-3 py-2 text-muted-foreground">
+                <CircleCheck className="mt-0.5 size-3.5 shrink-0 text-status-ok" />
+                <p className="min-w-0 leading-relaxed">
+                  最近一次导入成功，旧库回退快照位于同一目录：
+                  <code className="ml-1 font-mono text-[11px] break-all text-foreground">
+                    {status.lastBackup}
+                  </code>
+                </p>
+              </div>
+            )}
+
+            {notice && (
+              <div className="rounded-lg border border-border-subtle bg-muted/35 px-3 py-2 text-foreground">
+                {notice}
+              </div>
+            )}
+          </div>
+        )}
 
         {status?.restoreError && (
           <div
@@ -411,156 +476,81 @@ export function SystemMigration() {
           </div>
         )}
 
-        {/* Interactive Upload or Preview Box */}
-        {!pending &&
-          (preview ? (
-            <form
-              className="flex flex-col gap-3.5 rounded-lg border border-border-subtle bg-muted/25 p-4"
-              onSubmit={(event) => void handleConfirm(event)}
-            >
-              <div
-                aria-live="polite"
-                className="flex flex-col gap-1 text-xs"
-              >
-                <div className="flex flex-wrap items-center gap-2">
-                  <CircleCheck className="size-3.5 text-status-ok" />
-                  <span className="font-medium text-foreground">
-                    校验通过 ·{' '}
-                    {preview.data.withMedia
-                      ? '含图片迁移包（.bebot）'
-                      : '仅数据库备份（.db）'}
-                  </span>
-                  <span className="text-muted-foreground">
-                    预览在服务器保留 15 分钟，未确认前不会安排恢复。
-                  </span>
-                </div>
-                {!preview.data.withMedia && (
-                  <p className="text-muted-foreground">
-                    旧 .db 备份不包含图片文件。
-                  </p>
-                )}
-                {preview.data.missingMediaCount > 0 && (
-                  <p className="text-status-warn">
-                    缺失的图片无法从此备份恢复。
-                  </p>
-                )}
+        {/* Preview & Confirm Panel (only visible after file validation) */}
+        {!pending && preview && (
+          <form
+            className="flex flex-col gap-3 rounded-lg border border-border-subtle bg-muted/25 p-4"
+            onSubmit={(event) => void handleConfirm(event)}
+          >
+            <div aria-live="polite" className="flex flex-col gap-1 text-xs">
+              <div className="flex flex-wrap items-center gap-2">
+                <CircleCheck className="size-3.5 text-status-ok" />
+                <span className="font-medium text-foreground">
+                  校验通过 ·{' '}
+                  {preview.data.withMedia
+                    ? '含图片迁移包（.bebot）'
+                    : '仅数据库备份（.db）'}
+                </span>
+                <span className="text-muted-foreground">15 分钟内有效</span>
               </div>
+              <p className="text-muted-foreground">
+                确认后将在下次重启时覆盖当前数据（不是合并），当前管理员密码会保留。
+                {!preview.data.withMedia && ' 旧 .db 备份不包含图片文件。'}
+              </p>
+              {preview.data.missingMediaCount > 0 && (
+                <p className="text-status-warn">缺失的图片无法从此备份恢复。</p>
+              )}
+            </div>
 
-              <PreviewCounts preview={preview.data} />
+            <PreviewCounts preview={preview.data} />
 
-              <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:items-end">
-                <FieldGroup className="flex-1 sm:max-w-xs">
-                  <Field data-disabled={blocked}>
-                    <FieldLabel htmlFor="restore-password" className="text-xs">
-                      当前服务器的管理员密码
-                    </FieldLabel>
-                    <Input
-                      id="restore-password"
-                      ref={passwordInput}
-                      type="password"
-                      autoComplete="current-password"
-                      className="min-h-11 bg-background sm:h-8 sm:min-h-0"
-                      required
-                      disabled={blocked}
-                    />
-                  </Field>
-                </FieldGroup>
-                <div className="flex flex-col gap-2 sm:flex-row">
-                  <Button
-                    type="submit"
-                    variant="destructive"
-                    size="sm"
-                    className="min-h-11 sm:min-h-0"
+            <div className="flex flex-col gap-3 pt-1 sm:flex-row sm:items-end">
+              <FieldGroup className="flex-1 sm:max-w-xs">
+                <Field data-disabled={blocked}>
+                  <FieldLabel htmlFor="restore-password" className="text-xs">
+                    当前服务器的管理员密码
+                  </FieldLabel>
+                  <Input
+                    id="restore-password"
+                    ref={passwordInput}
+                    type="password"
+                    autoComplete="current-password"
+                    className="min-h-11 bg-background sm:h-8 sm:min-h-0"
+                    required
                     disabled={blocked}
-                  >
-                    {busy === 'confirm' && (
-                      <LoaderCircle
-                        className="animate-spin"
-                        data-icon="inline-start"
-                      />
-                    )}
-                    {busy === 'confirm' ? '提交中…' : '确认恢复（下次重启生效）'}
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    className="min-h-11 bg-background sm:min-h-0"
-                    disabled={blocked}
-                    onClick={() => void handleCancel()}
-                  >
-                    丢弃预览
-                  </Button>
-                </div>
-              </div>
-            </form>
-          ) : (
-            <form
-              className="flex flex-col gap-3 rounded-lg border border-border-subtle bg-muted/25 p-4"
-              onSubmit={(event) => void handlePreview(event)}
-            >
-              <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
-                <FieldGroup className="flex-1 sm:max-w-md">
-                  <Field data-disabled={blocked}>
-                    <FieldLabel htmlFor="restore-file" className="text-xs">
-                      选择备份文件
-                    </FieldLabel>
-                    <Input
-                      id="restore-file"
-                      ref={fileInput}
-                      type="file"
-                      accept=".db,.bebot"
-                      className="min-h-11 bg-background text-xs file:mr-3 file:rounded-md file:border-0 file:bg-secondary file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-secondary-foreground sm:h-9 sm:min-h-0"
-                      aria-describedby="restore-file-hint"
-                      disabled={blocked}
-                      onChange={(event) => {
-                        const selected = event.currentTarget.files?.[0] ?? null
-                        setError('')
-                        setNotice('')
-                        if (
-                          selected &&
-                          (!/\.(db|bebot)$/i.test(selected.name) ||
-                            selected.size === 0 ||
-                            selected.size > MAX_BACKUP_BYTES)
-                        ) {
-                          setError(
-                            selected.size > MAX_BACKUP_BYTES
-                              ? '备份文件不能超过 1 GiB。'
-                              : '请选择非空的 .db 或 .bebot 备份。'
-                          )
-                          event.currentTarget.value = ''
-                          setFile(null)
-                        } else {
-                          setFile(selected)
-                        }
-                      }}
-                    />
-                  </Field>
-                </FieldGroup>
+                  />
+                </Field>
+              </FieldGroup>
+              <div className="flex flex-col gap-2 sm:flex-row">
                 <Button
                   type="submit"
-                  variant="outline"
+                  variant="destructive"
                   size="sm"
-                  className="min-h-11 shrink-0 bg-background sm:h-9 sm:min-h-0"
-                  disabled={blocked || !file}
+                  className="min-h-11 sm:min-h-0"
+                  disabled={blocked}
                 >
-                  {busy === 'preview' && (
+                  {busy === 'confirm' && (
                     <LoaderCircle
                       className="animate-spin"
                       data-icon="inline-start"
                     />
                   )}
-                  {busy === 'preview' ? '上传并校验中…' : '上传并校验'}
+                  {busy === 'confirm' ? '提交中…' : '确认恢复（下次重启生效）'}
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="min-h-11 bg-background sm:min-h-0"
+                  disabled={blocked}
+                  onClick={() => void handleCancel()}
+                >
+                  丢弃预览
                 </Button>
               </div>
-              <FieldDescription
-                id="restore-file-hint"
-                className="text-xs leading-relaxed text-muted-foreground"
-              >
-                支持系统页导出的 .db 和 .bebot，最大 1 GiB。请勿直接复制运行中的数据库文件，最新消息可能还没写入主文件。
-              </FieldDescription>
-            </form>
-          ))}
+            </div>
+          </form>
+        )}
       </div>
     </>
   )

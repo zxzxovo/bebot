@@ -5,7 +5,7 @@ set -euo pipefail
 #
 # 用法示例：
 #   curl -fsSL https://raw.githubusercontent.com/zxzxovo/bebot/main/deploy/install.sh | sudo bash
-#   sudo bash deploy/install.sh --version v0.1.0           # 从 GitHub Releases 下载指定版本
+#   sudo bash deploy/install.sh --version v0.1.1           # 从 GitHub Releases 下载指定版本
 #   sudo bash deploy/install.sh --from-source              # 仓库目录内从源码构建并安装
 #   sudo bash deploy/install.sh --binary ./be_bot          # 安装已构建好的二进制
 #   sudo bash deploy/install.sh --uninstall                # 卸载服务与二进制（保留数据目录）
@@ -34,7 +34,7 @@ BeBot Linux 安装与 systemd 注册脚本
   --binary <path>     安装指定的已编译二进制文件
   --from-source       在当前仓库目录使用 bun + cargo 编译 release 二进制后安装
   --repo <owner/repo> 指定 GitHub 仓库（默认 zxzxovo/bebot，也可用环境变量 BEBOT_REPO）
-  --version <tag>     指定 Release 版本（默认 latest，例如 v0.1.0）
+  --version <tag>     指定 Release 版本（默认 latest，例如 v0.1.1）
   --host <addr>       首次初始化写入的监听地址（默认 0.0.0.0）
   --port <port>       首次初始化写入的监听端口（默认 3000）
   --uninstall         停止并移除 systemd 服务与二进制（保留 /var/lib/bebot 数据）

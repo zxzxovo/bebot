@@ -1171,15 +1171,6 @@ export function ChatPage({
                   </div>
                 )}
 
-                {isPlatformChat && (
-                  <div className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
-                    <Info className="size-3 shrink-0" />
-                    <span>
-                      将以 {botName} 身份直接发送到真实平台会话
-                    </span>
-                  </div>
-                )}
-
                 <div
                   className={cn(
                     'flex flex-col gap-2 rounded-xl border bg-card p-2 transition-colors focus-within:border-ring',
@@ -1261,7 +1252,7 @@ export function ChatPage({
                     <Button
                       type="button"
                       variant="ghost"
-                      size="icon-sm"
+                      size="icon"
                       onClick={() => fileInputRef.current?.click()}
                       disabled={isStreaming || refreshing}
                       aria-label="添加图片"
@@ -1292,7 +1283,7 @@ export function ChatPage({
                       <Button
                         type="button"
                         variant="outline"
-                        size="icon-sm"
+                        size="icon"
                         onClick={() => onCancelStream?.()}
                         aria-label="停止生成"
                         title="停止接收回复"
@@ -1303,7 +1294,7 @@ export function ChatPage({
                     ) : (
                       <Button
                         type="button"
-                        size="icon-sm"
+                        size="icon"
                         onClick={() => void handleSend()}
                         disabled={
                           isUploadingImages ||

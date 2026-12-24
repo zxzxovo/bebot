@@ -322,7 +322,7 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
         onBlur={captureSelection}
         onPaste={handlePaste}
         className={cn(
-          'rich-composer min-h-[38px] max-h-36 flex-1 overflow-y-auto whitespace-pre-wrap break-words px-2 py-2 text-sm leading-6 outline-none',
+          'rich-composer min-h-8 max-h-36 flex-1 overflow-y-auto whitespace-pre-wrap break-words px-2 py-1 text-sm leading-6 outline-none',
           disabled && 'pointer-events-none opacity-60',
           className
         )}
