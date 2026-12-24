@@ -1,0 +1,21 @@
+services:
+  bebot:
+    build: .
+    image: bebot:0.1.0
+    container_name: bebot
+    restart: unless-stopped
+    ports:
+      - "${BEBOT_PORT:-3000}:3000"
+    volumes:
+      - ./data:/data
+    environment:
+      BEBOT_HOST: "0.0.0.0"
+      BEBOT_PORT: "3000"
+      BEBOT_DB_PATH: "/data/bebot.db"
+      RUST_LOG: "${RUST_LOG:-info,be_bot=info}"
+      TZ: "${TZ:-Asia/Shanghai}"
+      # 首次启动时可选预置管理员密码（留空则在网页首次访问时设置）：
+      # BEBOT_ADMIN_PASSWORD: "change-me"
+    # 如需连接宿主机上的 NapCat / OneBot 11，可取消以下注释并在面板中使用 host.docker.internal：
+    # extra_hosts:
+    #   - "host.docker.internal:host-gateway"

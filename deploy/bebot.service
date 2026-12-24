@@ -1,0 +1,25 @@
+[Unit]
+Description=BeBot Companion Bot Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=bebot
+Group=bebot
+WorkingDirectory=/var/lib/bebot
+EnvironmentFile=-/etc/bebot/bebot.env
+ExecStart=/usr/local/bin/bebot
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+
+# 基础安全加固（允许读写数据目录，其余系统路径只读）
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/bebot
+
+[Install]
+WantedBy=multi-user.target

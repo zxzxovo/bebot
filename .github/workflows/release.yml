@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-web:
+    name: Build Frontend
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Install, lint, and build web assets
+        working-directory: web
+        run: |
+          bun install --frozen-lockfile
+          bun run lint
+          bun run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build-binary:
+    name: Build (${{ matrix.name }})
+    needs: build-web
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-amd64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bin: be_bot
+            asset: bebot-linux-amd64
+          - name: linux-arm64
+            os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            bin: be_bot
+            asset: bebot-linux-arm64
+            cross_linux_arm64: true
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            bin: be_bot
+            asset: bebot-macos-arm64
+          - name: macos-amd64
+            os: macos-15
+            target: x86_64-apple-darwin
+            bin: be_bot
+            asset: bebot-macos-amd64
+          - name: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: be_bot.exe
+            asset: bebot-windows-amd64.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install Linux ARM64 cross-compiler
+        if: matrix.cross_linux_arm64 == true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_STRIP: symbols
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ""
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Stage release binary
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "release-assets/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bebot-${{ matrix.name }}
+          path: release-assets/${{ matrix.asset }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: build-binary
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bebot-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: sha256sum bebot-* > SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          files=(release-assets/*)
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${files[@]}" --repo "${REPO}" --clobber
+          else
+            prerelease_flag=""
+            if [[ "${TAG}" == *-* ]]; then
+              prerelease_flag="--prerelease"
+            fi
+            gh release create "${TAG}" "${files[@]}" \
+              --repo "${REPO}" \
+              --title "BeBot ${TAG}" \
+              --generate-notes \
+              ${prerelease_flag}
+          fi

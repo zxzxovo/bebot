@@ -1,0 +1,31 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Frontend (Bun / Vite)
+/web/node_modules/
+/web/dist/
+/web/.vite/
+
+# Local runtime data & secrets
+/data/
+/.tmp/
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.bebot
+.*.bebot-restore/
+.env
+.env.*
+!.env.example
+
+# Editor & OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+.alma-snapshots/
+.audit/
+.obelisk/

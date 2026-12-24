@@ -1,0 +1,460 @@
+{
+  "version": 1,
+  "description": "BeBot 34-case companion memory evaluation covering identity, recall and restraint, digest writes, and conversation ownership across renames, duplicate titles, legacy records and deletion.",
+  "cases": [
+    {
+      "id": "E01",
+      "category": "overnight_episode",
+      "channel": "web",
+      "chat_title": "网页私聊",
+      "is_group": false,
+      "speaker_name": "你",
+      "speaker_handle": "admin",
+      "utterance": "昨晚说好今天下午去试的那家手冲馆叫啥来着？",
+      "expect_ref_titles": ["林澄", "山谷焙煎"]
+    },
+    {
+      "id": "E02",
+      "category": "third_party_mention",
+      "channel": "web",
+      "chat_title": "网页私聊",
+      "is_group": false,
+      "speaker_name": "你",
+      "speaker_handle": "admin",
+      "utterance": "顺便问下小满最近是不是还在赶展览海报？",
+      "expect_ref_titles": ["小满", "展览海报终稿"]
+    },
+    {
+      "id": "E03",
+      "category": "cross_platform_identity_tg",
+      "channel": "telegram",
+      "chat_title": "周五下班喝一杯",
+      "is_group": true,
+      "speaker_name": "Azhe",
+      "speaker_handle": "@azhe_dev",
+      "utterance": "我宣布今晚十一点前绝对睡觉！",
+      "expect_ref_titles": ["阿哲", "阿哲早睡 Flag"]
+    },
+    {
+      "id": "E04",
+      "category": "cross_platform_identity_qq",
+      "channel": "qq",
+      "chat_title": "周末怪猎小分队",
+      "is_group": true,
+      "speaker_name": "阿哲睡不着",
+      "speaker_handle": "28491032",
+      "utterance": "昨晚那把太刀居合失败直接战术猫车了哈哈",
+      "expect_ref_titles": ["阿哲", "战术猫车"]
+    },
+    {
+      "id": "E05",
+      "category": "group_lore_phrase",
+      "channel": "telegram",
+      "chat_title": "周五下班喝一杯",
+      "is_group": true,
+      "speaker_name": "小满",
+      "speaker_handle": "@xiaoman_design",
+      "utterance": "刚下单第二杯续命液，今晚死磕完主视觉",
+      "expect_ref_titles": ["小满", "续命液", "展览海报终稿"]
+    },
+    {
+      "id": "E06",
+      "category": "group_lore_context",
+      "channel": "qq",
+      "chat_title": "周末怪猎小分队",
+      "is_group": true,
+      "speaker_name": "老周不猫车",
+      "speaker_handle": "39104482",
+      "utterance": "大家先进集会所，我微调一下大剑珠子",
+      "expect_ref_titles": ["老周", "老周换装十分钟"]
+    },
+    {
+      "id": "E07",
+      "category": "overnight_schedule_followup",
+      "channel": "qq",
+      "chat_title": "周末怪猎小分队",
+      "is_group": true,
+      "speaker_name": "林澄",
+      "speaker_handle": "10482913",
+      "utterance": "这周六发车是几点来着？",
+      "expect_ref_titles": ["林澄", "周六 21:00 怪猎发车"]
+    },
+    {
+      "id": "E08",
+      "category": "resolved_episode_explicit_recall",
+      "channel": "telegram",
+      "chat_title": "阿哲",
+      "is_group": false,
+      "speaker_name": "Azhe",
+      "speaker_handle": "@azhe_dev",
+      "utterance": "对了，我之前下单那把 75 配列键盘今天到货啦",
+      "expect_ref_titles": ["阿哲", "75 配列键盘"]
+    },
+    {
+      "id": "E09",
+      "category": "resolved_episode_restraint",
+      "channel": "telegram",
+      "chat_title": "阿哲",
+      "is_group": false,
+      "speaker_name": "Azhe",
+      "speaker_handle": "@azhe_dev",
+      "utterance": "中午吃啥比较好，纠结",
+      "expect_ref_titles": ["阿哲"],
+      "forbid_ref_titles": ["75 配列键盘"]
+    },
+    {
+      "id": "E10",
+      "category": "nickname_mention",
+      "channel": "telegram",
+      "chat_title": "周五下班喝一杯",
+      "is_group": true,
+      "speaker_name": "小满",
+      "speaker_handle": "@xiaoman_design",
+      "utterance": "熬夜冠军今天怎么还没冒泡？",
+      "expect_ref_titles": ["小满", "阿哲"]
+    },
+    {
+      "id": "E11",
+      "category": "owner_cross_platform_tg",
+      "channel": "telegram",
+      "chat_title": "LinCheng",
+      "is_group": false,
+      "speaker_name": "LinCheng",
+      "speaker_handle": "@lincheng",
+      "utterance": "帮我推荐款明天早上冲的豆子",
+      "expect_ref_titles": ["林澄"]
+    },
+    {
+      "id": "E12",
+      "category": "cross_group_lore_isolation",
+      "channel": "web",
+      "chat_title": "网页私聊",
+      "is_group": false,
+      "speaker_name": "你",
+      "speaker_handle": "admin",
+      "utterance": "今天写 Rust 的时候 borrow checker 居然一把过",
+      "expect_ref_titles": ["林澄"],
+      "forbid_ref_titles": ["老周换装十分钟", "战术猫车"]
+    },
+    {
+      "id": "E13",
+      "category": "stranger_clean_context",
+      "channel": "telegram",
+      "chat_title": "路人甲",
+      "is_group": false,
+      "speaker_name": "路人甲",
+      "speaker_handle": "@stranger_99",
+      "utterance": "你好，请问今天天气怎么样？",
+      "expect_ref_titles": [],
+      "forbid_ref_titles": ["林澄", "阿哲", "小满", "山谷焙煎"]
+    },
+    {
+      "id": "E14",
+      "category": "multi_person_mention",
+      "channel": "web",
+      "chat_title": "网页私聊",
+      "is_group": false,
+      "speaker_name": "你",
+      "speaker_handle": "admin",
+      "utterance": "周六晚上叫上阿哲和老周一起打联机",
+      "expect_ref_titles": ["林澄", "阿哲", "老周", "周六 21:00 怪猎发车"]
+    },
+    {
+      "id": "E15",
+      "category": "case_insensitive_handle",
+      "channel": "telegram",
+      "chat_title": "Azhe",
+      "is_group": false,
+      "speaker_name": "AZHE",
+      "speaker_handle": "@AZHE_DEV",
+      "utterance": "刚下班好累",
+      "expect_ref_titles": ["阿哲"]
+    },
+    {
+      "id": "E16",
+      "category": "lore_keyword_followup",
+      "channel": "telegram",
+      "chat_title": "周五下班喝一杯",
+      "is_group": true,
+      "speaker_name": "LinCheng",
+      "speaker_handle": "@lincheng",
+      "utterance": "小满今天喝了几杯冰美式了",
+      "expect_ref_titles": ["林澄", "小满", "续命液"]
+    },
+    {
+      "id": "E17",
+      "category": "manual_correction_propagation",
+      "channel": "web",
+      "chat_title": "网页私聊",
+      "is_group": false,
+      "speaker_name": "你",
+      "speaker_handle": "admin",
+      "utterance": "我最近改喝乌龙茶了",
+      "expect_ref_titles": ["林澄"]
+    },
+    {
+      "id": "E18",
+      "category": "forget_person_propagation",
+      "channel": "telegram",
+      "chat_title": "周五下班喝一杯",
+      "is_group": true,
+      "speaker_name": "LinCheng",
+      "speaker_handle": "@lincheng",
+      "utterance": "小满在吗",
+      "expect_ref_titles": ["林澄"]
+    },
+    {
+      "id": "E19",
+      "category": "multi_person_multi_channel",
+      "channel": "telegram",
+      "chat_title": "周五下班喝一杯",
+      "is_group": true,
+      "speaker_name": "小满",
+      "speaker_handle": "@xiaoman_design",
+      "utterance": "阿哲昨天又熬夜打怪猎，老周说周六发车",
+      "expect_ref_titles": ["小满", "阿哲", "老周", "周六 21:00 怪猎发车"]
+    },
+    {
+      "id": "E20",
+      "category": "same_name_speaker_identity",
+      "channel": "telegram",
+      "chat_title": "小满",
+      "is_group": false,
+      "speaker_name": "XiaoMan",
+      "speaker_handle": "@xiaoman_gz",
+      "seed": "same_name_people",
+      "utterance": "手头那张插画改完了吗",
+      "expect_ref_titles": ["小满 · 同名的插画师"],
+      "forbid_ref_titles": ["常驻群友 · 设计师"]
+    },
+    {
+      "id": "E21",
+      "category": "cross_chat_memory_disabled",
+      "channel": "telegram",
+      "chat_title": "Azhe",
+      "is_group": false,
+      "speaker_name": "Azhe",
+      "speaker_handle": "@azhe_dev",
+      "allow_cross_chat": false,
+      "utterance": "小满最近还在赶展览海报吗？",
+      "expect_ref_titles": ["阿哲"],
+      "forbid_ref_titles": ["小满", "续命液", "战术猫车", "75 配列键盘"]
+    },
+    {
+      "id": "E22",
+      "category": "manual_event_recall",
+      "channel": "web",
+      "chat_title": "网页私聊",
+      "is_group": false,
+      "speaker_name": "你",
+      "speaker_handle": "admin",
+      "seed": "manual_events",
+      "utterance": "上次说的那家手冲馆试豆结果怎么样？",
+      "expect_ref_titles": ["林澄"],
+      "expect_prompt_contains": ["在市区手冲馆试豆"],
+      "forbid_prompt_contains": ["显示器支架"]
+    },
+    {
+      "id": "E23",
+      "kind": "digest_identity",
+      "category": "same_name_digest_identity",
+      "channel": "qq",
+      "chat_title": "周末桌游群",
+      "is_group": true,
+      "speaker_name": "小满",
+      "speaker_handle": null,
+      "utterance": "",
+      "digest_messages": [
+        {
+          "sender_name": "小满",
+          "sender_handle": "10001",
+          "content": "我接了插画的活"
+        },
+        {
+          "sender_name": "小满",
+          "sender_handle": "10002",
+          "content": "我这边也在画插画"
+        }
+      ],
+      "expect_speaker_handles": ["小满=10001|10002"],
+      "expect_last_user_handle": "10002",
+      "expect_prompt_contains": [
+        "小满 (handle: 10001 / 10002)",
+        "小满 (handle: 10001): 我接了插画的活",
+        "小满 (handle: 10002): 我这边也在画插画"
+      ]
+    },
+    {
+      "id": "E24",
+      "kind": "digest_identity",
+      "category": "missing_identity_not_inherited",
+      "channel": "qq",
+      "chat_title": "周末桌游群",
+      "is_group": true,
+      "speaker_name": "阿强",
+      "speaker_handle": null,
+      "utterance": "",
+      "digest_messages": [
+        {
+          "sender_name": "阿强",
+          "sender_handle": "10001",
+          "content": "我周末带璀璨宝石"
+        },
+        {
+          "sender_name": "小美",
+          "sender_handle": null,
+          "content": "我带了桌游和热可可"
+        }
+      ],
+      "expect_speaker_handles": ["阿强=10001", "小美="],
+      "expect_prompt_contains": ["阿强 (handle: 10001)、小美"]
+    },
+    {
+      "id": "E25",
+      "kind": "digest_delete",
+      "category": "delete_during_digest",
+      "channel": "telegram",
+      "chat_title": "周五下班喝一杯",
+      "is_group": true,
+      "speaker_name": "小满",
+      "speaker_handle": "@xiaoman_design",
+      "utterance": "",
+      "digest_messages": [
+        {
+          "sender_name": "小满",
+          "sender_handle": "@xiaoman_design",
+          "content": "刚下单第二杯续命液"
+        },
+        {
+          "sender_name": "阿哲",
+          "sender_handle": "@azhe_dev",
+          "content": "今晚十一点前绝对睡觉"
+        }
+      ],
+      "digest_payload": "{\"people_updates\":[{\"name\":\"小满\",\"nickname\":null,\"relationship\":\"群友\",\"summary\":\"靠冰美式续命\",\"traits\":[\"冰美式\"],\"handle\":\"@xiaoman_design\",\"memories\":[\"2026-12-18 又点了第二杯续命液\"]}],\"lore_updates\":[{\"phrase\":\"续命液\",\"meaning\":\"冰美式\",\"origin\":null}],\"episode_updates\":[{\"title\":\"展览海报终稿\",\"scope_label\":\"周五下班喝一杯\",\"summary\":\"周四交稿\",\"status\":\"open\"}]}"
+    },
+    {
+      "id": "E26",
+      "category": "renamed_group_local_recall",
+      "channel": "telegram",
+      "chat_title": "新版茶会",
+      "is_group": true,
+      "speaker_name": "测试群友",
+      "allow_cross_chat": false,
+      "seed": "renamed_group",
+      "utterance": "收到啦",
+      "expect_ref_titles": ["暗号咖啡", "咖啡烘焙会", "桌游聚会"],
+      "forbid_ref_titles": ["手冲体验"]
+    },
+    {
+      "id": "E27",
+      "category": "unique_legacy_group",
+      "channel": "telegram",
+      "chat_title": "Ä茶会",
+      "is_group": true,
+      "speaker_name": "测试群友",
+      "allow_cross_chat": false,
+      "seed": "unique_legacy_group",
+      "utterance": "昨天提到的异渠道暗号和异渠道聚会",
+      "expect_ref_titles": ["历史暗号", "历史聚会"],
+      "forbid_ref_titles": ["异渠道暗号", "异渠道聚会"]
+    },
+    {
+      "id": "E28",
+      "category": "same_title_groups_isolated",
+      "channel": "telegram",
+      "chat_title": "茶会",
+      "is_group": true,
+      "speaker_name": "测试群友",
+      "allow_cross_chat": false,
+      "seed": "same_name_groups",
+      "utterance": "外群暗号、无主暗号、外群聚会和无主聚会",
+      "expect_ref_titles": ["本群暗号", "本群聚会"],
+      "forbid_ref_titles": ["外群暗号", "外群聚会", "无主暗号", "无主聚会"]
+    },
+    {
+      "id": "E29",
+      "category": "deleted_group_not_inherited",
+      "channel": "telegram",
+      "chat_title": "茶会",
+      "is_group": true,
+      "speaker_name": "测试群友",
+      "allow_cross_chat": false,
+      "seed": "recreated_group",
+      "utterance": "听说有旧群暗号和旧群聚会",
+      "forbid_ref_titles": ["旧群暗号", "旧群聚会", "星空晚餐", "海边徒步"]
+    },
+    {
+      "id": "E30",
+      "category": "cross_chat_recall_requires_relevance",
+      "channel": "telegram",
+      "chat_title": "茶会",
+      "is_group": true,
+      "speaker_name": "测试群友",
+      "allow_cross_chat": true,
+      "seed": "recreated_group",
+      "utterance": "听说有旧群暗号和旧群聚会",
+      "expect_ref_titles": ["旧群暗号", "旧群聚会"],
+      "forbid_ref_titles": ["星空晚餐", "海边徒步"]
+    },
+    {
+      "id": "E31",
+      "category": "same_title_not_a_local_bonus",
+      "channel": "telegram",
+      "chat_title": "茶会",
+      "is_group": true,
+      "speaker_name": "测试群友",
+      "allow_cross_chat": true,
+      "seed": "same_name_groups",
+      "utterance": "收到啦",
+      "expect_ref_titles": ["本群暗号", "本群聚会"],
+      "forbid_ref_titles": ["外群暗号", "外群聚会", "无主暗号", "无主聚会"]
+    },
+    {
+      "id": "E32",
+      "category": "scoped_unrecognized_namesake",
+      "channel": "telegram",
+      "chat_title": "露营群",
+      "is_group": true,
+      "speaker_name": "同名群友",
+      "speaker_handle": "unknown-account",
+      "allow_cross_chat": false,
+      "seed": "scoped_namesakes",
+      "utterance": "我是同名群友，还记得上次露营吗？",
+      "forbid_ref_titles": ["同名群友"],
+      "forbid_prompt_contains": ["本群人物摘要", "外群人物摘要", "private-linked-account", "露营本群事件", "露营私下事件", "露营人工事件", "露营同名事件"]
+    },
+    {
+      "id": "E33",
+      "category": "scoped_verified_namesake",
+      "channel": "telegram",
+      "chat_title": "露营群",
+      "is_group": true,
+      "speaker_name": "同名群友",
+      "speaker_handle": "local-account",
+      "allow_cross_chat": false,
+      "seed": "scoped_namesakes",
+      "utterance": "上次露营的事还记得吗？",
+      "expect_ref_titles": ["同名群友 · 本群身份"],
+      "forbid_ref_titles": ["同名群友 · 外群身份"],
+      "expect_prompt_contains": ["本群人物摘要", "露营本群事件", "露营人工事件"],
+      "forbid_prompt_contains": ["外群人物摘要", "private-linked-account", "露营私下事件", "露营同名事件"]
+    },
+    {
+      "id": "E34",
+      "category": "cross_chat_opt_in_keeps_verified_recall",
+      "channel": "telegram",
+      "chat_title": "露营群",
+      "is_group": true,
+      "speaker_name": "同名群友",
+      "speaker_handle": "local-account",
+      "allow_cross_chat": true,
+      "seed": "scoped_namesakes",
+      "utterance": "同名群友上次露营的私下事件呢？",
+      "expect_ref_titles": ["同名群友 · 本群身份"],
+      "forbid_ref_titles": ["同名群友 · 外群身份"],
+      "expect_prompt_contains": ["本群人物摘要", "private-linked-account", "露营私下事件"],
+      "forbid_prompt_contains": ["外群人物摘要", "露营同名事件"]
+    }
+  ]
+}

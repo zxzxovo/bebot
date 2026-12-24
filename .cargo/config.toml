@@ -1,0 +1,7 @@
+[target.x86_64-pc-windows-msvc]
+# 若系统 PATH 已安装 LLVM lld-link，可取消下行注释启用更快的链接速度：
+# linker = "lld-link.exe"
+rustflags = ["-C", "link-arg=/DEBUG:FASTLINK"]
+
+[env]
+TS_RS_EXPORT_DIR = { value = "web/src/types/generated", relative = true }
