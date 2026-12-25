@@ -53,6 +53,9 @@ export function createPageProps({
       streamingText: selectedStream ? selectedStream.text : null,
       activeTools: selectedStream ? selectedStream.tools : NO_TOOLS,
       isStreaming: !!selectedStream,
+      liveReply: chat.liveReply,
+      onDismissLiveReply: () =>
+        chat.handleDismissLiveReply(state.selectedConversationId),
       onCancelStream: () =>
         chat.handleCancelStream(state.selectedConversationId),
       hasChatModel,

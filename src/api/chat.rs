@@ -13,6 +13,7 @@ use crate::api::AppState;
 use crate::auth::AuthSession;
 use crate::core::BrainStreamEvent;
 use crate::core::channel::{DeliveryOutcome, OutboundMention, OutboundMessage};
+use crate::core::live::LiveReplyEvent;
 use crate::core::media::MAX_ATTACHMENTS_PER_MESSAGE;
 use crate::db::Db;
 use crate::error::{AppError, AppResult};
@@ -130,6 +131,89 @@ pub async fn list_messages(
         None => state.db.list_messages(&conversation_id, limit),
     }?;
     Ok(Json(list))
+}
+
+/// Subscribe to real-time inbound messages and live bot thinking/streaming reply events for one
+/// conversation (used by the panel when viewing QQ / Telegram chats).
+pub async fn stream_live_events(
+    _auth: AuthSession,
+    State(state): State<AppState>,
+    Path(conversation_id): Path<String>,
+) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    if state.db.get_conversation(&conversation_id)?.is_none() {
+        return Err(AppError::NotFound("未找到该对话".to_string()));
+    }
+
+    let live = state.brain.live().clone();
+    // Subscribe before reading the snapshot so no event between them can be missed.
+    let mut rx = live.subscribe();
+    let initial_snapshot = live.snapshot(&conversation_id);
+
+    let event_stream = stream! {
+        if let Some(snapshot) = initial_snapshot
+            && let Ok(data) = serde_json::to_string(&snapshot)
+        {
+            yield Ok(Event::default().event("snapshot").data(data));
+        }
+
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    if ev.conversation_id() != conversation_id {
+                        continue;
+                    }
+                    let rendered = match ev {
+                        LiveReplyEvent::Snapshot(s) => serde_json::to_string(&s)
+                            .ok()
+                            .map(|d| ("snapshot", d)),
+                        LiveReplyEvent::Delta { run_id, delta, .. } => serde_json::to_string(
+                            &serde_json::json!({ "runId": run_id, "delta": delta }),
+                        )
+                        .ok()
+                        .map(|d| ("delta", d)),
+                        LiveReplyEvent::Tool { run_id, tool, .. } => serde_json::to_string(
+                            &serde_json::json!({ "runId": run_id, "tool": tool }),
+                        )
+                        .ok()
+                        .map(|d| ("tool", d)),
+                        LiveReplyEvent::Message { message, .. } => serde_json::to_string(&message)
+                            .ok()
+                            .map(|d| ("message", d)),
+                        LiveReplyEvent::Done {
+                            run_id, message, ..
+                        } => serde_json::to_string(
+                            &serde_json::json!({ "runId": run_id, "message": message }),
+                        )
+                        .ok()
+                        .map(|d| ("done", d)),
+                        LiveReplyEvent::Error { run_id, error, .. } => serde_json::to_string(
+                            &serde_json::json!({ "runId": run_id, "error": error }),
+                        )
+                        .ok()
+                        .map(|d| ("error", d)),
+                        LiveReplyEvent::Cleared { run_id, .. } => serde_json::to_string(
+                            &serde_json::json!({ "runId": run_id }),
+                        )
+                        .ok()
+                        .map(|d| ("cleared", d)),
+                    };
+                    if let Some((name, data)) = rendered {
+                        yield Ok(Event::default().event(name).data(data));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    if let Some(snapshot) = live.snapshot(&conversation_id)
+                        && let Ok(data) = serde_json::to_string(&snapshot)
+                    {
+                        yield Ok(Event::default().event("snapshot").data(data));
+                    }
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    };
+
+    Ok(Sse::new(event_stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(20))))
 }
 
 pub async fn upload_image(

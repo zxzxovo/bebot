@@ -19,6 +19,7 @@ import type { FetchProviderModelsRequest } from '@/types/generated/FetchProvider
 import type { FetchProviderModelsResponse } from '@/types/generated/FetchProviderModelsResponse'
 import type { GroupLoreDto } from '@/types/generated/GroupLoreDto'
 import type { LinkIdentityRequest } from '@/types/generated/LinkIdentityRequest'
+import type { LiveReplySnapshotDto } from '@/types/generated/LiveReplySnapshotDto'
 import type { MergePeopleRequest } from '@/types/generated/MergePeopleRequest'
 import type { LoginRequest } from '@/types/generated/LoginRequest'
 import type { MatchModelRequest } from '@/types/generated/MatchModelRequest'
@@ -555,4 +556,133 @@ export async function sendMessageStream(
   }
 
   return outcome ?? (signal?.aborted ? { kind: 'aborted' } : { kind: 'incomplete' })
+}
+
+export interface ConversationLiveHandlers {
+  onSnapshot?: (snapshot: LiveReplySnapshotDto) => void
+  onDelta?: (runId: string, delta: string) => void
+  onTool?: (runId: string, tool: StreamToolEvent) => void
+  onMessage?: (message: ChatMessageDto) => void
+  onDone?: (runId: string, message: ChatMessageDto) => void
+  onError?: (runId: string, error: string) => void
+  onCleared?: (runId: string) => void
+}
+
+/**
+ * Subscribe to real-time inbound messages and live bot thinking/streaming replies
+ * for an external platform conversation via `GET /api/conversations/{id}/live`.
+ */
+export async function subscribeConversationLive(
+  conversationId: string,
+  handlers: ConversationLiveHandlers,
+  signal?: AbortSignal
+): Promise<'closed' | 'aborted' | 'unavailable'> {
+  let resp: Response
+  try {
+    resp = await fetch(
+      `/api/conversations/${encodeURIComponent(conversationId)}/live`,
+      {
+        method: 'GET',
+        credentials: 'same-origin',
+        headers: { Accept: 'text/event-stream' },
+        cache: 'no-store',
+        signal,
+      }
+    )
+  } catch {
+    return signal?.aborted ? 'aborted' : 'unavailable'
+  }
+
+  if (signal?.aborted) return 'aborted'
+  if (!resp.ok || !resp.body) return 'unavailable'
+
+  const reader = resp.body.getReader()
+  const decoder = new TextDecoder('utf-8')
+  const parser = createSseParser()
+
+  const dispatch = (frames: SseFrame[]) => {
+    for (const frame of frames) {
+      let payload: unknown
+      try {
+        payload = JSON.parse(frame.data)
+      } catch {
+        continue
+      }
+      if (!payload || typeof payload !== 'object') continue
+      const obj = payload as Record<string, unknown>
+      switch (frame.event) {
+        case 'snapshot': {
+          const snap = payload as LiveReplySnapshotDto
+          if (snap.conversationId === conversationId && typeof snap.runId === 'string') {
+            handlers.onSnapshot?.(snap)
+          }
+          break
+        }
+        case 'delta': {
+          if (typeof obj.runId === 'string' && typeof obj.delta === 'string') {
+            handlers.onDelta?.(obj.runId, obj.delta)
+          }
+          break
+        }
+        case 'tool': {
+          if (typeof obj.runId === 'string' && obj.tool && typeof obj.tool === 'object') {
+            handlers.onTool?.(obj.runId, obj.tool as StreamToolEvent)
+          }
+          break
+        }
+        case 'message': {
+          const msg = payload as ChatMessageDto
+          if (msg.conversationId === conversationId && typeof msg.id === 'string') {
+            handlers.onMessage?.(msg)
+          }
+          break
+        }
+        case 'done': {
+          const msg = obj.message as ChatMessageDto | undefined
+          if (
+            typeof obj.runId === 'string' &&
+            msg &&
+            msg.conversationId === conversationId &&
+            typeof msg.id === 'string'
+          ) {
+            handlers.onDone?.(obj.runId, msg)
+          }
+          break
+        }
+        case 'error': {
+          if (typeof obj.runId === 'string' && typeof obj.error === 'string') {
+            handlers.onError?.(obj.runId, obj.error)
+          }
+          break
+        }
+        case 'cleared': {
+          if (typeof obj.runId === 'string') {
+            handlers.onCleared?.(obj.runId)
+          }
+          break
+        }
+      }
+    }
+  }
+
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (signal?.aborted) return 'aborted'
+      if (done) {
+        dispatch(parser.push(decoder.decode()))
+        dispatch(parser.flush())
+        return 'closed'
+      }
+      dispatch(parser.push(decoder.decode(value, { stream: true })))
+    }
+  } catch {
+    return signal?.aborted ? 'aborted' : 'closed'
+  } finally {
+    try {
+      void reader.cancel().catch(() => {})
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
 }

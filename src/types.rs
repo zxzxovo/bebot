@@ -685,6 +685,27 @@ pub struct StreamToolEvent {
     pub status: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum LiveReplyPhase {
+    Thinking,
+    Streaming,
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct LiveReplySnapshotDto {
+    pub conversation_id: String,
+    pub run_id: String,
+    pub phase: LiveReplyPhase,
+    pub text: String,
+    pub tools: Vec<StreamToolEvent>,
+    pub error: Option<String>,
+}
+
 // ── Memory DTOs (Phase 2 / M1) ───────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
@@ -1511,6 +1532,8 @@ mod tests {
         EpisodeDto::export().unwrap();
         UpsertEpisodeRequest::export().unwrap();
         StreamToolEvent::export().unwrap();
+        LiveReplyPhase::export().unwrap();
+        LiveReplySnapshotDto::export().unwrap();
         SoulConfigDto::export().unwrap();
         UpdateSoulConfigRequest::export().unwrap();
         DeliveryStatus::export().unwrap();

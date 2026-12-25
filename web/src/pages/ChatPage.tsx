@@ -68,6 +68,7 @@ import type {
   PersonDto,
   StreamToolEvent,
 } from '@/types/domain'
+import type { LiveReplyState } from '@/controllers/types'
 
 interface ChatPageProps {
   conversations: ConversationDto[]
@@ -84,6 +85,8 @@ interface ChatPageProps {
   streamingText: string | null
   activeTools: StreamToolEvent[]
   isStreaming: boolean
+  liveReply?: LiveReplyState | null
+  onDismissLiveReply?: () => void
   /** Aborts the in-flight reply of the selected conversation. */
   onCancelStream?: () => void
   hasChatModel: boolean
@@ -199,6 +202,8 @@ export function ChatPage({
   streamingText,
   activeTools,
   isStreaming,
+  liveReply = null,
+  onDismissLiveReply,
   onCancelStream,
   hasChatModel,
   botName = 'BeBot',
@@ -231,6 +236,7 @@ export function ChatPage({
   const messageScrollRef = useRef<HTMLDivElement>(null)
   const messageContentRef = useRef<HTMLDivElement>(null)
   const stickToBottomRef = useRef(true)
+  const lastScrollTopRef = useRef(0)
   const fileInputRef = useRef<HTMLInputElement>(null)
   const composerRef = useRef<RichComposerHandle>(null)
 
@@ -370,17 +376,30 @@ export function ChatPage({
     }
   }
 
+  const lastMessageId = messages.at(-1)?.id ?? ''
+
   useEffect(() => {
     const scroller = messageScrollRef.current
     const content = messageContentRef.current
     if (!scroller || !content) return
     const stickToBottom = () => {
-      if (stickToBottomRef.current) scroller.scrollTop = scroller.scrollHeight
+      if (!stickToBottomRef.current) return
+      scroller.scrollTop = scroller.scrollHeight
+      lastScrollTopRef.current = scroller.scrollTop
     }
     const onScroll = () => {
       const remaining = scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop
       const request = historyRequestRef.current
-      stickToBottomRef.current = (!request || request.signal.aborted) && remaining <= 32
+      const loadingOlder = !!request && !request.signal.aborted
+      const scrolledUp = scroller.scrollTop < lastScrollTopRef.current - 2
+      if (!loadingOlder) {
+        if (remaining <= 48) {
+          stickToBottomRef.current = true
+        } else if (scrolledUp) {
+          stickToBottomRef.current = false
+        }
+      }
+      lastScrollTopRef.current = scroller.scrollTop
     }
     const observer = new ResizeObserver(stickToBottom)
     observer.observe(content)
@@ -395,9 +414,21 @@ export function ChatPage({
   useEffect(() => {
     const scroller = messageScrollRef.current
     if (scroller && stickToBottomRef.current) {
-      scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' })
+      scroller.scrollTop = scroller.scrollHeight
+      lastScrollTopRef.current = scroller.scrollTop
     }
-  }, [messages.length, streamingText, activeTools.length])
+  }, [
+    lastMessageId,
+    messages.length,
+    isStreaming,
+    streamingText,
+    activeTools.length,
+    liveReply?.runId,
+    liveReply?.phase,
+    liveReply?.text,
+    liveReply?.tools.length,
+    liveReply?.error,
+  ])
 
   // A switched-away draft keeps completed attachments, not work still reading/uploading.
   useLayoutEffect(() => {
@@ -1145,6 +1176,8 @@ export function ChatPage({
                 streamingText={streamingText}
                 activeTools={activeTools}
                 isStreaming={isStreaming}
+                liveReply={liveReply}
+                onDismissLiveReply={onDismissLiveReply}
                 botName={botName}
                 endRef={endRef}
                 contentRef={messageContentRef}

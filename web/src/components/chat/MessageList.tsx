@@ -4,6 +4,7 @@ import {
   LoaderCircle,
   OctagonX,
   Sparkles,
+  X,
 } from '@/components/icons'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
 import {
@@ -21,8 +22,10 @@ import { cn } from '@/lib/utils'
 import type {
   ChatMessageDto,
   ConversationDto,
+  LiveReplyPhase,
   StreamToolEvent,
 } from '@/types/domain'
+import type { LiveReplyState } from '@/controllers/types'
 
 export interface MessageListProps {
   conversation: Pick<ConversationDto, 'channel' | 'isGroup'>
@@ -30,6 +33,8 @@ export interface MessageListProps {
   streamingText: string | null
   activeTools: StreamToolEvent[]
   isStreaming: boolean
+  liveReply?: LiveReplyState | null
+  onDismissLiveReply?: () => void
   botName: string
   endRef: RefObject<HTMLDivElement | null>
   contentRef: RefObject<HTMLDivElement | null>
@@ -183,32 +188,89 @@ function MessageRow({
   )
 }
 
+interface StreamingMessageProps {
+  botName: string
+  side: 'left' | 'right'
+  phase: LiveReplyPhase
+  activeTools: StreamToolEvent[]
+  streamingText: string
+  error?: string
+  onDismiss?: () => void
+}
+
 function StreamingMessage({
   botName,
+  side,
+  phase,
   activeTools,
   streamingText,
-}: Pick<MessageListProps, 'botName' | 'activeTools' | 'streamingText'>) {
+  error,
+  onDismiss,
+}: StreamingMessageProps) {
+  const isRightSide = side === 'right'
+  const isError = phase === 'error'
+  const hasRunningTool = activeTools.some((tool) => tool.status === 'running')
+  const statusLabel = isError
+    ? '回复失败'
+    : hasRunningTool
+      ? '调用工具中…'
+      : streamingText
+        ? '回复中…'
+        : '思考中…'
+
   return (
-    <article className="flex items-start gap-3">
+    <article
+      data-live-reply={phase}
+      data-live-side={side}
+      className={cn(
+        'flex items-start gap-3',
+        isRightSide && 'flex-row-reverse'
+      )}
+    >
       <Avatar className="mt-0.5 size-7 shrink-0 border border-border">
-        <AvatarFallback className="bg-card text-[11px] font-medium text-foreground">
+        <AvatarFallback
+          className={cn(
+            'text-[11px] font-medium',
+            isRightSide
+              ? 'bg-secondary text-secondary-foreground'
+              : 'bg-card text-foreground'
+          )}
+        >
           {botName.slice(0, 2)}
         </AvatarFallback>
       </Avatar>
-      <div className="flex min-w-0 max-w-[78%] flex-col items-start gap-2">
-        <div className="flex items-center gap-2 px-0.5">
+      <div
+        className={cn(
+          'flex min-w-0 max-w-[78%] flex-col gap-2',
+          isRightSide ? 'items-end' : 'items-start'
+        )}
+      >
+        <div
+          className={cn(
+            'flex items-center gap-2 px-0.5',
+            isRightSide && 'flex-row-reverse'
+          )}
+        >
           <span className="text-xs font-medium text-foreground">
             {botName}
           </span>
-          <span className="text-[11px] text-muted-foreground">
-            {activeTools.some((tool) => tool.status === 'running')
-              ? '调用工具中…'
-              : '回复中…'}
+          <span
+            className={cn(
+              'text-[11px]',
+              isError ? 'text-destructive' : 'text-muted-foreground'
+            )}
+          >
+            {statusLabel}
           </span>
         </div>
 
         {activeTools.length > 0 && (
-          <div className="flex flex-wrap gap-1.5">
+          <div
+            className={cn(
+              'flex flex-wrap gap-1.5',
+              isRightSide && 'justify-end'
+            )}
+          >
             {activeTools.map((tool, index) => {
               const isFailed = tool.status === 'error'
               return (
@@ -243,8 +305,78 @@ function StreamingMessage({
           </div>
         )}
 
-        <div className="max-w-full rounded-xl border border-border-subtle bg-card px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap text-foreground">
-          {streamingText ? <MessageBody content={streamingText} /> : '…'}
+        <div
+          className={cn(
+            'max-w-full rounded-xl px-4 py-2.5 text-sm leading-relaxed whitespace-pre-wrap',
+            isError
+              ? 'border border-destructive/30 bg-destructive/5 text-foreground'
+              : isRightSide
+                ? 'bg-primary text-primary-foreground'
+                : 'border border-border-subtle bg-card text-foreground'
+          )}
+        >
+          {streamingText ? (
+            <div className="min-w-0">
+              <MessageBody content={streamingText} />
+              {!isError && (
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'streaming-caret ml-0.5 inline-block h-[1em] w-[2px] align-[-0.12em] rounded-full',
+                    isRightSide ? 'bg-primary-foreground/80' : 'bg-foreground/70'
+                  )}
+                />
+              )}
+            </div>
+          ) : !isError ? (
+            <div
+              role="status"
+              aria-label={hasRunningTool ? '正在调用工具' : '正在思考'}
+              className="flex items-center gap-2 py-0.5 text-xs"
+            >
+              <span className="thinking-dots inline-flex items-center gap-1">
+                <span className="size-1.5 rounded-full bg-current" />
+                <span className="size-1.5 rounded-full bg-current" />
+                <span className="size-1.5 rounded-full bg-current" />
+              </span>
+              <span
+                className={cn(
+                  isRightSide
+                    ? 'text-primary-foreground/80'
+                    : 'text-muted-foreground'
+                )}
+              >
+                {hasRunningTool ? '正在调用工具…' : '正在思考…'}
+              </span>
+            </div>
+          ) : null}
+
+          {isError && (
+            <div
+              role="alert"
+              className={cn(
+                'flex items-start justify-between gap-2.5 text-xs text-destructive',
+                streamingText && 'mt-2 border-t border-destructive/20 pt-2'
+              )}
+            >
+              <div className="flex min-w-0 items-start gap-1.5">
+                <OctagonX className="mt-0.5 size-3.5 shrink-0" />
+                <span className="min-w-0 break-words">
+                  {error ? `回复生成失败：${error}` : '回复生成失败，请稍后重试'}
+                </span>
+              </div>
+              {onDismiss && (
+                <button
+                  type="button"
+                  aria-label="关闭失败提示"
+                  onClick={onDismiss}
+                  className="shrink-0 rounded p-0.5 text-destructive/70 transition-colors hover:bg-destructive/10 hover:text-destructive"
+                >
+                  <X className="size-3" />
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
     </article>
@@ -257,6 +389,8 @@ export function MessageList({
   streamingText,
   activeTools,
   isStreaming,
+  liveReply = null,
+  onDismissLiveReply,
   botName,
   endRef,
   contentRef,
@@ -264,10 +398,13 @@ export function MessageList({
   onOpenMemoryTab,
 }: MessageListProps) {
   const isPlatformChat = conversation.channel !== 'web'
+  const showWebStream = !isPlatformChat && isStreaming
+  const showPlatformLive = isPlatformChat && !!liveReply
+  const hasActiveAssistantBubble = showWebStream || showPlatformLive
 
   return (
     <div ref={contentRef} className="mx-auto flex max-w-3xl flex-col gap-6 px-6 py-7">
-      {messages.length === 0 && (!isStreaming || isPlatformChat) ? (
+      {messages.length === 0 && !hasActiveAssistantBubble ? (
         <Empty className="my-16 border-none">
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -296,11 +433,25 @@ export function MessageList({
         ))
       )}
 
-      {isStreaming && !isPlatformChat && (
+      {showWebStream && (
         <StreamingMessage
           botName={botName}
+          side="left"
+          phase={streamingText ? 'streaming' : 'thinking'}
           activeTools={activeTools}
-          streamingText={streamingText}
+          streamingText={streamingText ?? ''}
+        />
+      )}
+
+      {showPlatformLive && liveReply && (
+        <StreamingMessage
+          botName={botName}
+          side="right"
+          phase={liveReply.phase}
+          activeTools={liveReply.tools}
+          streamingText={liveReply.text}
+          error={liveReply.error}
+          onDismiss={onDismissLiveReply}
         />
       )}
 

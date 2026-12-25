@@ -104,6 +104,7 @@ pub fn build_router(state: AppState) -> Router {
             "/conversations/{id}/messages",
             get(chat::list_messages).post(chat::send_message_stream),
         )
+        .route("/conversations/{id}/live", get(chat::stream_live_events))
         // Memory & People
         .route(
             "/memory/people",

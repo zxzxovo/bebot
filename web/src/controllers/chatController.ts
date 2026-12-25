@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { toast } from 'sonner'
 import type { ComposerMention } from '@/components/RichComposer'
-import { api, CHAT_PAGE_SIZE, sendMessageStream } from '@/lib/api'
+import {
+  api,
+  CHAT_PAGE_SIZE,
+  sendMessageStream,
+  subscribeConversationLive,
+} from '@/lib/api'
 import { quoteFromMessage } from '@/lib/chat'
 import {
   OPTIMISTIC_ID_PREFIX,
@@ -31,6 +36,7 @@ import type {
   AppStateController,
   ChatController,
   ConvStream,
+  LiveReplyState,
   WorkspaceController,
 } from './types'
 
@@ -66,6 +72,7 @@ export function useChatController(
   const {
     authStatus,
     activeSection,
+    conversations,
     selectedConversationId,
     messagesByConv,
     setMessagesByConv,
@@ -88,11 +95,20 @@ export function useChatController(
   const messageReadsRef = useRef(new Map<string, { foreground: boolean }>())
   const [gapsByConv, setGapsByConv] = useState<Record<string, HistoryGap[]>>({})
   const [historyEndByConv, setHistoryEndByConv] = useState<Record<string, boolean>>({})
+  const [liveRepliesByConv, setLiveRepliesByConv] = useState<Record<string, LiveReplyState>>({})
   const selectedMessages = messagesByConv[selectedConversationId] ?? []
+  const selectedChannel = conversations.find((c) => c.id === selectedConversationId)?.channel
+  const liveReply = liveRepliesByConv[selectedConversationId] ?? null
   const hasOlderMessages = !!gapsByConv[selectedConversationId]?.length || (
     !historyEndByConv[selectedConversationId] &&
     selectedMessages.filter((msg) => !isOptimisticMessageId(msg.id)).length >= CHAT_PAGE_SIZE
   )
+
+  const handleDismissLiveReply = useCallback((conversationId: string) => {
+    setLiveRepliesByConv((prev) =>
+      conversationId in prev ? omitMapKeys(prev, [conversationId]) : prev
+    )
+  }, [])
 
   const applyServerMessages = useCallback(
     (conversationId: string, msgs: ChatMessageDto[]) => {
@@ -233,6 +249,151 @@ export function useChatController(
   ])
 
   useEffect(() => {
+    if (
+      !authStatus?.authenticated ||
+      activeSection !== 'chat' ||
+      !selectedConversationId ||
+      !selectedChannel ||
+      selectedChannel === 'web'
+    ) {
+      return
+    }
+    const convId = selectedConversationId
+    const controller = new AbortController()
+    let retryTimer: number | null = null
+
+    const connect = async () => {
+      while (!controller.signal.aborted && !deletedConvIdsRef.current.has(convId)) {
+        const result = await subscribeConversationLive(
+          convId,
+          {
+            onSnapshot: (snap) => {
+              if (controller.signal.aborted || deletedConvIdsRef.current.has(convId)) return
+              setLiveRepliesByConv((prev) => ({
+                ...prev,
+                [convId]: {
+                  runId: snap.runId,
+                  phase: snap.phase,
+                  text: snap.text,
+                  tools: snap.tools,
+                  error: snap.error ?? undefined,
+                },
+              }))
+            },
+            onDelta: (runId, delta) => {
+              if (controller.signal.aborted || deletedConvIdsRef.current.has(convId)) return
+              setLiveRepliesByConv((prev) => {
+                const current = prev[convId]
+                const sameRun = current && current.runId === runId
+                return {
+                  ...prev,
+                  [convId]: {
+                    runId,
+                    phase: 'streaming',
+                    text: sameRun ? current.text + delta : delta,
+                    tools: sameRun ? current.tools : [],
+                  },
+                }
+              })
+            },
+            onTool: (runId, tool) => {
+              if (controller.signal.aborted || deletedConvIdsRef.current.has(convId)) return
+              setLiveRepliesByConv((prev) => {
+                const current = prev[convId]
+                const sameRun = current && current.runId === runId
+                return {
+                  ...prev,
+                  [convId]: {
+                    runId,
+                    phase: sameRun ? current.phase : 'thinking',
+                    text: sameRun ? current.text : '',
+                    tools: mergeToolEvent(sameRun ? current.tools : [], tool),
+                    error: sameRun ? current.error : undefined,
+                  },
+                }
+              })
+            },
+            onMessage: (message) => {
+              if (controller.signal.aborted || deletedConvIdsRef.current.has(convId)) return
+              setMessagesByConv((prev) => ({
+                ...prev,
+                [convId]: upsertMessage(prev[convId] ?? [], message),
+              }))
+              void workspace.load(['conversations'], { silent: true })
+            },
+            onDone: (runId, message) => {
+              if (controller.signal.aborted || deletedConvIdsRef.current.has(convId)) return
+              setMessagesByConv((prev) => ({
+                ...prev,
+                [convId]: upsertMessage(prev[convId] ?? [], message),
+              }))
+              setLiveRepliesByConv((prev) =>
+                prev[convId]?.runId === runId ? omitMapKeys(prev, [convId]) : prev
+              )
+              void workspace.load(['conversations'], { silent: true })
+              if (message.toolCalls.length > 0) {
+                workspace.invalidate(['routines'])
+              }
+              scheduleAfter(2500, () => {
+                void workspace.load(MEMORY_RESOURCES, { silent: true })
+              })
+            },
+            onError: (runId, error) => {
+              if (controller.signal.aborted || deletedConvIdsRef.current.has(convId)) return
+              setLiveRepliesByConv((prev) => {
+                const current = prev[convId]
+                const sameRun = current && current.runId === runId
+                return {
+                  ...prev,
+                  [convId]: {
+                    runId,
+                    phase: 'error',
+                    text: sameRun ? current.text : '',
+                    tools: sameRun ? current.tools : [],
+                    error,
+                  },
+                }
+              })
+              void readMessages(convId, false, () => !controller.signal.aborted)
+            },
+            onCleared: (runId) => {
+              if (controller.signal.aborted || deletedConvIdsRef.current.has(convId)) return
+              setLiveRepliesByConv((prev) =>
+                prev[convId]?.runId === runId ? omitMapKeys(prev, [convId]) : prev
+              )
+            },
+          },
+          controller.signal
+        )
+        if (result === 'aborted' || controller.signal.aborted) return
+        const delayMs = result === 'closed' ? 2000 : 10000
+        await new Promise<void>((resolve) => {
+          retryTimer = window.setTimeout(() => {
+            retryTimer = null
+            resolve()
+          }, delayMs)
+        })
+      }
+    }
+
+    void connect()
+    return () => {
+      controller.abort()
+      if (retryTimer !== null) window.clearTimeout(retryTimer)
+    }
+  }, [
+    authStatus?.authenticated,
+    activeSection,
+    selectedConversationId,
+    selectedChannel,
+    deletedConvIdsRef,
+    setMessagesByConv,
+    workspace,
+    scheduleAfter,
+    readMessages,
+  ])
+
+  useEffect(() => {
     const requests = activeRequestsRef.current
     const latestRequestIds = latestRequestIdsRef.current
     return () => {
@@ -284,6 +445,7 @@ export function useChatController(
     setHistoryEndByConv((prev) => omitMapKeys(prev, ids))
     setGapsByConv((prev) => omitMapKeys(prev, ids))
     setStreamsByConv((prev) => omitMapKeys(prev, ids))
+    setLiveRepliesByConv((prev) => omitMapKeys(prev, ids))
 
     void workspace.load(['routines', 'chatPolicyOverview'], { silent: true })
     const removedMemory =
@@ -479,6 +641,8 @@ export function useChatController(
 
   return {
     hasOlderMessages,
+    liveReply,
+    handleDismissLiveReply,
     handleLoadOlderMessages,
     handleCreateWebConversation,
     handleDeleteConversations,

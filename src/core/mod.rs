@@ -1,4 +1,5 @@
 pub mod channel;
+pub mod live;
 pub mod llm;
 pub mod media;
 pub mod memory;
@@ -15,6 +16,7 @@ use chrono::Local;
 use futures_util::{Stream, StreamExt};
 
 use crate::core::channel::{InboundMessage, OutboundMention, OutboundPart, split_mentions};
+use crate::core::live::{LiveDirectiveFilter, LiveReplyGuard, LiveReplyHub};
 use crate::core::llm::{ChatTurn, LlmGateway, LlmRequest, LlmStreamEvent, LlmToolCall};
 use crate::core::media::{ImageBudget, MediaStore, role_uses_images};
 use crate::core::memory::{
@@ -467,6 +469,7 @@ pub struct Brain {
     tools: ToolRegistry,
     media: MediaStore,
     digest: MemoryDigestCoordinator,
+    live: LiveReplyHub,
 }
 
 impl Brain {
@@ -478,7 +481,12 @@ impl Brain {
             tools,
             media,
             digest,
+            live: LiveReplyHub::new(),
         }
+    }
+
+    pub fn live(&self) -> &LiveReplyHub {
+        &self.live
     }
 
     pub fn llm(&self) -> &Arc<dyn LlmGateway> {
@@ -777,9 +785,9 @@ impl Brain {
         partial_text: &str,
         state: &ToolLoopState,
         error: &str,
-    ) {
+    ) -> Option<ChatMessageDto> {
         if state.recorded_tools.is_empty() {
-            return;
+            return None;
         }
         let marker = format!("（回复生成中断：{error}）");
         let content = if partial_text.trim().is_empty() {
@@ -787,10 +795,14 @@ impl Brain {
         } else {
             format!("{}\n{marker}", partial_text.trim())
         };
-        if let Err(err) = self.persist_tool_reply(
+        match self.persist_tool_reply(
             reply, &content, &state.recorded_tools, &state.media_paths, None, Some(error),
         ) {
-            tracing::warn!(error = %err, "failed to persist interrupted assistant reply");
+            Ok(msg) => Some(msg),
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to persist interrupted assistant reply");
+                None
+            }
         }
     }
 
@@ -1022,7 +1034,143 @@ impl Brain {
         })
     }
 
-    /// Execute an agentic non-streaming turn (used by Telegram, QQ, and Routines).
+    /// Execute an agentic turn for inbound external messages (Telegram, QQ), streaming tokens
+    /// and tool status updates to `live` in real time when the gateway supports streaming.
+    async fn run_inbound_tool_loop(
+        &self,
+        mut req: LlmRequest,
+        answer_only_prompt: &str,
+        tool_ctx: &ToolContext,
+        reply: &ReplySink<'_>,
+        live: &LiveReplyGuard,
+    ) -> Result<(String, Vec<ToolCallDto>, Vec<String>), (AppError, Option<ChatMessageDto>)> {
+        let mut state = ToolLoopState::default();
+        let mut directive_filter = LiveDirectiveFilter::new();
+        let mut emitted_any_live_text = false;
+
+        for round in 0..=MAX_TOOL_ROUNDS {
+            let final_round = enter_tool_round(round, &mut req, answer_only_prompt);
+
+            let (round_text, pending_calls) = if self.llm.prefers_inbound_stream() {
+                let mut delta_stream = match self.llm.chat_stream(req.clone()).await {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        let persisted = self.persist_interrupted_reply(
+                            reply,
+                            &state.final_text,
+                            &state,
+                            &err.to_string(),
+                        );
+                        return Err((err, persisted));
+                    }
+                };
+                let mut round_text = String::new();
+                let mut pending_calls: Vec<LlmToolCall> = Vec::new();
+                let mut stream_error: Option<AppError> = None;
+
+                while let Some(ev_res) = delta_stream.next().await {
+                    match ev_res {
+                        Ok(LlmStreamEvent::TextDelta(delta)) => {
+                            round_text.push_str(&delta);
+                            let visible = directive_filter.push(&delta);
+                            if !visible.is_empty() {
+                                emitted_any_live_text = true;
+                                live.append_delta(&visible);
+                            }
+                        }
+                        Ok(LlmStreamEvent::ToolCalls(calls)) => {
+                            pending_calls.extend(calls);
+                        }
+                        Err(err) => {
+                            stream_error = Some(err);
+                            break;
+                        }
+                    }
+                }
+
+                if let Some(err) = stream_error {
+                    let partial = merge_partial_text(&state.final_text, &round_text);
+                    let persisted =
+                        self.persist_interrupted_reply(reply, &partial, &state, &err.to_string());
+                    return Err((err, persisted));
+                }
+                (round_text, pending_calls)
+            } else {
+                let turn = match self.llm.chat_complete_turn(req.clone()).await {
+                    Ok(turn) => turn,
+                    Err(err) => {
+                        let persisted = self.persist_interrupted_reply(
+                            reply,
+                            &state.final_text,
+                            &state,
+                            &err.to_string(),
+                        );
+                        return Err((err, persisted));
+                    }
+                };
+                let visible = directive_filter.push(&turn.text);
+                if !visible.is_empty() {
+                    emitted_any_live_text = true;
+                    live.append_delta(&visible);
+                }
+                (turn.text, turn.tool_calls)
+            };
+
+            if final_round || pending_calls.is_empty() {
+                state.append_trimmed_text(&round_text);
+                break;
+            }
+
+            if !round_text.trim().is_empty() {
+                state.append_trimmed_text(&round_text);
+                if emitted_any_live_text {
+                    live.append_delta("\n");
+                }
+            }
+            state.push_assistant_tool_turn(&mut req, round_text, &pending_calls);
+
+            for call in pending_calls {
+                let label = self.tools.label_for(&call.name);
+                let preview = summarize_tool_args(&call.arguments);
+                live.push_tool(StreamToolEvent {
+                    tool_name: call.name.clone(),
+                    label: label.clone(),
+                    summary: preview,
+                    status: "running".to_string(),
+                });
+
+                let (result_json, dto, mut paths) = self
+                    .tools
+                    .execute_call(&self.db, tool_ctx, &call.name, call.arguments)
+                    .await;
+                state.media_paths.append(&mut paths);
+                let is_err = result_json.get("error").is_some();
+                live.push_tool(StreamToolEvent {
+                    tool_name: call.name.clone(),
+                    label,
+                    summary: dto.result_snippet.clone(),
+                    status: if is_err { "error" } else { "done" }.to_string(),
+                });
+                state.record_tool_result(&mut req, call.id, &result_json, dto);
+            }
+        }
+
+        let tail = directive_filter.finish();
+        if !tail.is_empty() {
+            live.append_delta(&tail);
+        }
+
+        let reply_text = state.final_text.trim().to_string();
+        if reply_text.is_empty() && state.media_paths.is_empty() && !state.recorded_tools.is_empty()
+        {
+            let message = "模型在最后一轮未返回回复内容";
+            let persisted = self.persist_interrupted_reply(reply, "", &state, message);
+            return Err((AppError::Upstream(message.to_string()), persisted));
+        }
+        Ok((reply_text, state.recorded_tools, state.media_paths))
+    }
+
+    /// Execute an agentic non-streaming turn (used by Routines).
     ///
     /// Enforces the same round budget as the streaming path: the final allowed round answers
     /// only, clearing tools and any tool calls the model returns there. A model failure after
@@ -1122,6 +1270,10 @@ impl Brain {
                 )
             })?;
 
+        // Notify any browser watching this external conversation immediately so the incoming
+        // peer message appears without waiting for the 5-second poll.
+        self.live.publish_message(&conv.id, &user_msg);
+
         // Trigger non-blocking memory digest threshold check for EVERY allowed inbound user message
         // (even if the bot decides not to reply in mention_only / smart / muted mode).
         self.digest.notify_user_message(&conv.id);
@@ -1216,18 +1368,28 @@ impl Brain {
             }
         }
 
+        // Bot has committed to replying and is entering the LLM stage: show the live thinking
+        // bubble immediately in any browser viewing this conversation.
+        let live_guard = self.live.begin(&conv.id);
+
         let PreparedTurn {
             req,
             answer_only_prompt,
             retrieved,
             soul,
-        } = self.build_request_with_memory(
+        } = match self.build_request_with_memory(
             &conv,
             policy.as_ref(),
             &resolved_speaker,
             inbound.sender_handle.as_deref(),
             &user_msg,
-        )?;
+        ) {
+            Ok(turn) => turn,
+            Err(err) => {
+                live_guard.fail(err.to_string());
+                return Err(err);
+            }
+        };
 
         let tool_ctx = ToolContext {
             conversation_id: conv.id.clone(),
@@ -1244,11 +1406,23 @@ impl Brain {
             memory_refs: &retrieved.refs,
         };
 
-        let (raw_reply_text, recorded_tools, media_paths) = self
-            .run_complete_tool_loop(req, &answer_only_prompt, &tool_ctx, &reply_sink)
-            .await?;
+        let (raw_reply_text, recorded_tools, media_paths) = match self
+            .run_inbound_tool_loop(req, &answer_only_prompt, &tool_ctx, &reply_sink, &live_guard)
+            .await
+        {
+            Ok(res) => res,
+            Err((err, Some(persisted_interrupted))) => {
+                live_guard.complete(&persisted_interrupted);
+                return Err(err);
+            }
+            Err((err, None)) => {
+                live_guard.fail(err.to_string());
+                return Err(err);
+            }
+        };
         let (explicit_quote, reply_text) = parse_reply_mode_directive(&raw_reply_text);
         if reply_text.is_empty() && media_paths.is_empty() {
+            live_guard.clear();
             return Ok(None);
         }
 
@@ -1259,14 +1433,21 @@ impl Brain {
         };
         let persisted_reply_to = reply_to_original.then(|| message_quote_of(&user_msg));
 
-        let bot_msg = self.persist_tool_reply(
+        let bot_msg = match self.persist_tool_reply(
             &reply_sink,
             &reply_text,
             &recorded_tools,
             &media_paths,
             persisted_reply_to.as_ref(),
             None,
-        )?;
+        ) {
+            Ok(msg) => msg,
+            Err(err) => {
+                live_guard.fail(err.to_string());
+                return Err(err);
+            }
+        };
+        live_guard.complete(&bot_msg);
         let media_paths = self.media.paths_for(&bot_msg.attachments);
         let conv_mentions = resolve_conversation_mentions(
             &self.db,
@@ -3933,5 +4114,120 @@ mod tests {
         assert!(reqs[0].system_prompt.contains("本群可直接 @ 的成员："));
         assert!(reqs[0].system_prompt.contains("阿强"));
         assert!(!reqs[0].system_prompt.contains("本群可直接 @ 的成员：小满"));
+    }
+
+    #[tokio::test]
+    async fn inbound_streaming_broadcasts_thinking_deltas_and_failure() {
+        struct StreamingInboundGateway {
+            steps: std::sync::Mutex<std::collections::VecDeque<Vec<AppResult<LlmStreamEvent>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmGateway for StreamingInboundGateway {
+            fn prefers_inbound_stream(&self) -> bool {
+                true
+            }
+
+            async fn chat_stream(&self, _req: LlmRequest) -> AppResult<crate::core::llm::LlmStream> {
+                let events = self.steps.lock().unwrap().pop_front().unwrap_or_default();
+                Ok(Box::pin(futures_util::stream::iter(events)))
+            }
+
+            async fn chat_complete(&self, _req: LlmRequest) -> AppResult<String> {
+                unreachable!()
+            }
+
+            async fn chat_complete_turn(
+                &self,
+                _req: LlmRequest,
+            ) -> AppResult<crate::core::llm::LlmTurnOutput> {
+                unreachable!()
+            }
+
+            async fn generate_image(
+                &self,
+                _prompt: &str,
+                _size: Option<&str>,
+            ) -> AppResult<crate::core::llm::GeneratedImage> {
+                unreachable!()
+            }
+
+            async fn test_provider(&self, _provider: &crate::db::ProviderRecord) -> AppResult<String> {
+                unreachable!()
+            }
+        }
+
+        let db = Db::open_in_memory().unwrap();
+        let gateway = Arc::new(StreamingInboundGateway {
+            steps: std::sync::Mutex::new(
+                vec![
+                    vec![
+                        Ok(LlmStreamEvent::TextDelta("[[re".to_string())),
+                        Ok(LlmStreamEvent::TextDelta("ply]] ".to_string())),
+                        Ok(LlmStreamEvent::TextDelta("慢慢".to_string())),
+                        Ok(LlmStreamEvent::TextDelta("揭露".to_string())),
+                    ],
+                    vec![
+                        Ok(LlmStreamEvent::TextDelta("一半".to_string())),
+                        Err(AppError::Upstream("上游流中断".to_string())),
+                    ],
+                ]
+                .into(),
+            ),
+        });
+        let brain = Brain::new(
+            db.clone(),
+            gateway,
+            ToolRegistry::new(),
+            MediaStore::open(std::env::temp_dir().join("bebot-live-stream-test"), db.clone()),
+        );
+        let mut rx = brain.live().subscribe();
+
+        // Turn 1: succeeds while hiding `[[reply]] ` from streamed deltas.
+        let reply = brain
+            .handle_inbound(private_inbound("第一句"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(reply.reply_to_original);
+        assert_eq!(reply.content, "慢慢揭露");
+
+        let mut events1 = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            events1.push(ev);
+        }
+        assert!(events1.iter().any(|ev| matches!(ev, crate::core::live::LiveReplyEvent::Message { .. })));
+        assert!(events1.iter().any(|ev| matches!(
+            ev,
+            crate::core::live::LiveReplyEvent::Snapshot(s)
+                if s.phase == crate::types::LiveReplyPhase::Thinking
+        )));
+        let streamed_text: String = events1
+            .iter()
+            .filter_map(|ev| match ev {
+                crate::core::live::LiveReplyEvent::Delta { delta, .. } => Some(delta.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_text, "慢慢揭露");
+        assert!(events1.iter().any(|ev| matches!(
+            ev,
+            crate::core::live::LiveReplyEvent::Done { message, .. } if message.content == "慢慢揭露"
+        )));
+
+        // Turn 2: fails mid-stream and broadcasts error without leaving stuck snapshot.
+        let err = brain.handle_inbound(private_inbound("第二句")).await.unwrap_err();
+        assert!(err.to_string().contains("上游流中断"));
+        let mut saw_error = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let crate::core::live::LiveReplyEvent::Error { error, .. } = ev
+                && error.contains("上游流中断")
+            {
+                saw_error = true;
+            }
+        }
+        assert!(saw_error, "stream failure must broadcast live error event");
+        let conv = db.list_conversations().unwrap().pop().unwrap();
+        assert!(brain.live().snapshot(&conv.id).is_none());
     }
 }

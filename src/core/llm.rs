@@ -118,6 +118,11 @@ pub trait LlmGateway: Send + Sync {
     async fn chat_stream(&self, req: LlmRequest) -> AppResult<LlmStream>;
     async fn chat_complete(&self, req: LlmRequest) -> AppResult<String>;
     async fn chat_complete_turn(&self, req: LlmRequest) -> AppResult<LlmTurnOutput>;
+    /// Whether inbound external channel turns should stream tokens live via `chat_stream`.
+    /// Production `HttpLlmGateway` returns `true`; legacy test mocks default to `false`.
+    fn prefers_inbound_stream(&self) -> bool {
+        false
+    }
     async fn complete_smart_gate(
         &self,
         _system_prompt: &str,

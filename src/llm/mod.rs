@@ -133,6 +133,10 @@ impl HttpLlmGateway {
 
 #[async_trait]
 impl LlmGateway for HttpLlmGateway {
+    fn prefers_inbound_stream(&self) -> bool {
+        true
+    }
+
     async fn chat_stream(&self, req: LlmRequest) -> AppResult<LlmStream> {
         let route = Route::load(&self.db, req.role)?;
         let turns = &PreparedTurns::new(req, &route);

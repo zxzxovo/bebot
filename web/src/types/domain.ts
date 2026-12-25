@@ -30,6 +30,8 @@ export type { FetchProviderModelsResponse } from '@/types/generated/FetchProvide
 export type { GroupLoreDto } from '@/types/generated/GroupLoreDto'
 export type { InputModality } from '@/types/generated/InputModality'
 export type { LinkIdentityRequest } from '@/types/generated/LinkIdentityRequest'
+export type { LiveReplyPhase } from '@/types/generated/LiveReplyPhase'
+export type { LiveReplySnapshotDto } from '@/types/generated/LiveReplySnapshotDto'
 export type { MergePeopleRequest } from '@/types/generated/MergePeopleRequest'
 export type { MatchModelRequest } from '@/types/generated/MatchModelRequest'
 export type { MemoryDigestConfigDto } from '@/types/generated/MemoryDigestConfigDto'

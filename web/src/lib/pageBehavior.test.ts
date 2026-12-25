@@ -680,6 +680,70 @@ describe('real App and ChatPage with local HTTP fixtures', () => {
     expect(Math.abs(await anchorTop() - anchor)).toBeLessThanOrEqual(1)
   }, 30_000)
 
+  test('platform live stream shows right-side thinking, progressive reveal, auto-scroll and failure dismissal', async () => {
+    const initial = Array.from({ length: 24 }, (_, index) => ({
+      ...message(`m${index}`, `旧消息 ${index}`),
+      senderRole: 'user',
+      senderName: '群友',
+    }))
+    defaults['GET /api/conversations'] = [{ ...conversation('a'), channel: 'qq', isGroup: true }, conversation('b')]
+    defaults['GET /api/conversations/a/messages'] = initial
+
+    const sse = (event: string, data: unknown) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`
+    const doneMessage = {
+      ...message('bot-live-1', '流式回复完成'),
+      senderRole: 'assistant',
+      senderName: 'BeBot',
+    }
+    const liveKey = 'GET /api/conversations/a/live'
+    queued.set(liveKey, [
+      // First connection: thinking -> streaming -> error -> stays visible until dismissed
+      async (route) => route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream; charset=utf-8',
+        body: [
+          sse('snapshot', {
+            conversationId: 'a',
+            runId: 'run-1',
+            phase: 'thinking',
+            text: '',
+            tools: [],
+            error: null,
+          }),
+          sse('delta', { runId: 'run-1', delta: '流式回复' }),
+          sse('delta', { runId: 'run-1', delta: '完成' }),
+          sse('done', { runId: 'run-1', message: doneMessage }),
+          sse('snapshot', {
+            conversationId: 'a',
+            runId: 'run-2',
+            phase: 'thinking',
+            text: '',
+            tools: [],
+            error: null,
+          }),
+          sse('delta', { runId: 'run-2', delta: '半截回复' }),
+          sse('error', { runId: 'run-2', error: '模型网关超时' }),
+        ].join(''),
+      }),
+    ])
+
+    await openApp()
+    const scroller = page.getByTestId('message-scroll')
+    // Done message arrived via live SSE and auto-scrolled into view at the bottom.
+    await browserExpect(scroller.getByText('流式回复完成', { exact: true })).toHaveCount(1)
+    // Subsequent failure renders on the right side with partial text and alert, and can be dismissed.
+    const liveBubble = scroller.locator('[data-live-side="right"][data-live-reply="error"]')
+    await browserExpect(liveBubble).toBeVisible()
+    await browserExpect(liveBubble.getByText('半截回复')).toBeVisible()
+    await browserExpect(liveBubble.getByRole('alert')).toContainText('模型网关超时')
+    const distanceFromBottom = await scroller.evaluate(
+      (el) => el.scrollHeight - el.clientHeight - el.scrollTop
+    )
+    expect(distanceFromBottom).toBeLessThanOrEqual(4)
+    await liveBubble.getByRole('button', { name: '关闭失败提示', exact: true }).click()
+    await browserExpect(liveBubble).toHaveCount(0)
+  })
+
   test('safe Markdown and the mobile sheet survive a late history response after switching', async () => {
     await page.setViewportSize({ width: 390, height: 844 })
     const latest = 'GET /api/conversations/a/messages'

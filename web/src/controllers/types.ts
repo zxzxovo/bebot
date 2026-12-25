@@ -17,6 +17,7 @@ import type {
   EpisodeDto,
   GroupLoreDto,
   LinkIdentityRequest,
+  LiveReplyPhase,
   MemoryDigestConfigDto,
   ModelRoleDto,
   NavSection,
@@ -57,6 +58,14 @@ export interface ConvStream {
   requestId: string
   text: string
   tools: StreamToolEvent[]
+}
+
+export interface LiveReplyState {
+  runId: string
+  phase: LiveReplyPhase
+  text: string
+  tools: StreamToolEvent[]
+  error?: string
 }
 
 export interface ActiveRequest {
@@ -143,6 +152,8 @@ export interface AuthController {
 
 export interface ChatController {
   hasOlderMessages: boolean
+  liveReply: LiveReplyState | null
+  handleDismissLiveReply: (conversationId: string) => void
   handleLoadOlderMessages: (
     conversationId: string,
     beforeId: string,
