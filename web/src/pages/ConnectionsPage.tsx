@@ -761,13 +761,15 @@ export function ConnectionsPage({
       : endpointInput || null
     // Backend contract: null keeps the stored value, "" clears it. Telegram's
     // legacy group whitelist is cleared only on an explicit click, so saving
-    // any other field keeps it; QQ still sends its access token.
+    // any other field keeps it; QQ still sends its access token, and Telegram
+    // proxyUrl sends "" when cleared so an old proxy can be removed.
     const secondaryValue = kind === 'qq'
       ? secondaryInput
       : clearLegacyGroups
         ? ''
         : null
-    const proxyUrl = kind === 'telegram' ? proxyInput || null : null
+    const updateProxyUrl = kind === 'telegram' ? proxyInput : null
+    const createProxyUrl = kind === 'telegram' ? proxyInput || null : null
 
     const session = accountDialogSessionRef.current
     setSavingChannel(true)
@@ -781,7 +783,7 @@ export function ConnectionsPage({
           endpointOrToken,
           clearEndpoint: isQqReverseWs ? true : null,
           secondaryValue,
-          proxyUrl,
+          proxyUrl: updateProxyUrl,
         })
         if (accountDialogSessionRef.current !== session) return
         notifySave(
@@ -797,7 +799,7 @@ export function ConnectionsPage({
           enabled: accountForm.enabled,
           endpointOrToken: isQqReverseWs ? '' : endpointOrToken,
           secondaryValue: kind === 'qq' ? secondaryInput || null : null,
-          proxyUrl,
+          proxyUrl: createProxyUrl,
         })
         if (accountDialogSessionRef.current !== session) return
         if (isQqReverseWs) {
@@ -1451,6 +1453,7 @@ export function ConnectionsPage({
                     <Input
                       id="acc-tg-token"
                       type="password"
+                      autoComplete="new-password"
                       value={accountForm.endpointOrToken}
                       onChange={(e) =>
                         setAccountForm((f) => ({
@@ -1481,6 +1484,7 @@ export function ConnectionsPage({
                     </div>
                     <Input
                       id="acc-tg-proxy"
+                      autoComplete="off"
                       value={accountForm.proxyUrl}
                       onChange={(e) =>
                         setAccountForm((f) => ({

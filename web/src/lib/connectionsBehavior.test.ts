@@ -348,4 +348,28 @@ describe('ConnectionsPage account dialog legacy whitelist', () => {
     )
     expect(secretInputTypes).toEqual(['password'])
   })
+
+  test('clearing a Telegram proxy URL submits an empty string instead of null and saves a replacement', async () => {
+    const telegram = { ...account('telegram', 'tg-proxy', null), proxyUrl: 'http://127.0.0.1:7897' }
+    await openChannels([telegram])
+    await page.getByRole('button', { name: '配置', exact: true }).click()
+    await browserExpect(page.getByLabel('代理地址（可选）', { exact: true })).toHaveValue('http://127.0.0.1:7897')
+    await page.getByLabel('代理地址（可选）', { exact: true }).fill('')
+    handlers.set('/api/channels/tg-proxy', [
+      async (route) => respond(route, { ...telegram, proxyUrl: null }),
+    ])
+    await page.getByRole('button', { name: '保存账号', exact: true }).click()
+    await browserExpect(page.getByRole('dialog')).toHaveCount(0)
+    expect(channelWrites('tg-proxy')[0]?.body.proxyUrl).toBe('')
+
+    await page.getByRole('button', { name: '配置', exact: true }).click()
+    await browserExpect(page.getByLabel('代理地址（可选）', { exact: true })).toHaveValue('')
+    await page.getByLabel('代理地址（可选）', { exact: true }).fill('socks5://127.0.0.1:1080')
+    handlers.set('/api/channels/tg-proxy', [
+      async (route) => respond(route, { ...telegram, proxyUrl: 'socks5://127.0.0.1:1080' }),
+    ])
+    await page.getByRole('button', { name: '保存账号', exact: true }).click()
+    await browserExpect(page.getByRole('dialog')).toHaveCount(0)
+    expect(channelWrites('tg-proxy')[1]?.body.proxyUrl).toBe('socks5://127.0.0.1:1080')
+  })
 })
