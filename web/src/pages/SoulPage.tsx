@@ -262,6 +262,7 @@ export function SoulPage({
         quietHoursEnd: currentSoulForm.quietEnabled
           ? currentSoulForm.quietEnd.trim()
           : null,
+        maxToolRounds: null,
       })
       setSoulDraft(null)
       toast.success('人设与风格已保存')
@@ -270,6 +271,20 @@ export function SoulPage({
     } finally {
       setSavingSoul(false)
     }
+  }
+
+  const handleSaveMaxToolRounds = async (rounds: number) => {
+    if (!soul) return
+    await onSaveSoul({
+      botName: soul.botName,
+      persona: soul.persona,
+      speakingStyle: soul.speakingStyle,
+      boundaries: soul.boundaries,
+      quietHoursStart: soul.quietHoursStart,
+      quietHoursEnd: soul.quietHoursEnd,
+      maxToolRounds: rounds,
+    })
+    toast.success(`单次最大工具调用轮次已保存为 ${rounds} 轮`)
   }
 
   // ── Memory Digest Schedule state ───────────────────────────────────────────
@@ -927,6 +942,8 @@ export function SoulPage({
           tools={tools}
           routines={routines}
           conversations={conversations}
+          maxToolRounds={soul?.maxToolRounds ?? 8}
+          onSaveMaxToolRounds={handleSaveMaxToolRounds}
           onGoConnections={onGoConnections}
           onToggleTool={(name, enabled) => {
             void onToggleTool(name, enabled).catch((err) =>

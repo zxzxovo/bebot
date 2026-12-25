@@ -232,126 +232,63 @@ export function SystemPage({
           </h2>
 
           <div className="flex flex-col divide-y divide-border-subtle rounded-xl border border-border bg-card">
-            <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-4">
-              <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 text-xs">
-                <div className="flex items-center gap-2">
-                  <span className="size-2 rounded-full bg-status-ok" />
-                  <span className="text-sm font-medium text-foreground">
-                    BeBot v{status?.version ?? '0.1.3'}
+            <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-5 py-3.5">
+              <div className="flex items-center gap-2">
+                <span className="size-2 rounded-full bg-status-ok" />
+                <span className="text-sm font-medium text-foreground">
+                  服务运行中
+                </span>
+                {status?.startedAt && (
+                  <span className="text-xs text-muted-foreground">
+                    · 启动于 {status.startedAt}
                   </span>
-                  {updateInfo && !updateInfo.hasUpdate && (
-                    <Badge
-                      variant="secondary"
-                      className="h-5 gap-1 rounded px-1.5 text-[11px] font-normal text-muted-foreground"
-                    >
-                      <CircleCheck className="size-3 text-status-ok" />
-                      已是最新
-                    </Badge>
-                  )}
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="xs"
-                    className="text-muted-foreground hover:text-foreground"
-                    disabled={checkingUpdate || applyingUpdate || restartingAfterUpdate}
-                    onClick={() => void handleCheckUpdate()}
-                  >
-                    {checkingUpdate && (
-                      <LoaderCircle
-                        className="animate-spin"
-                        data-icon="inline-start"
-                      />
-                    )}
-                    {checkingUpdate ? '检查中…' : '检查更新'}
-                  </Button>
-                </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs">
                 <span className="text-muted-foreground">
                   已运行{' '}
-                  <span className="font-mono text-foreground">
+                  <span className="font-mono font-medium tabular-nums text-foreground">
                     {status?.uptimeLabel ?? '—'}
                   </span>
                 </span>
                 <span className="text-muted-foreground">
                   数据库{' '}
-                  <span className="font-mono text-foreground">
+                  <span className="font-mono font-medium tabular-nums text-foreground">
                     {status?.dbSizeLabel ?? '—'}
                   </span>
                 </span>
                 <span className="text-muted-foreground">
-                  媒体文件{' '}
-                  <span className="font-mono text-foreground">
+                  媒体{' '}
+                  <span className="font-mono font-medium tabular-nums text-foreground">
                     {status?.mediaCount ?? 0}
                   </span>
                 </span>
               </div>
-
-              <span className="font-mono text-[11px] text-muted-foreground">
-                会话 {status?.conversationsCount ?? 0} · 消息{' '}
-                {status?.messagesCount ?? 0} · 人物 {status?.peopleCount ?? 0} ·
-                群梗 {status?.loreCount ?? 0} · 话题 {status?.episodesCount ?? 0}{' '}
-                · 定时 {status?.routinesCount ?? 0}
-              </span>
             </div>
 
-            {updateInfo?.hasUpdate && (
-              <div className="flex flex-col gap-2.5 bg-muted/25 px-5 py-3 text-xs sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex min-w-0 flex-col gap-0.5">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="font-medium text-foreground">
-                      发现新版本 v{updateInfo.latestVersion}
-                    </span>
-                    <a
-                      href={updateInfo.releaseUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-                    >
-                      查看更新说明
-                    </a>
-                  </div>
-                  {!updateInfo.canAutoUpdate && updateInfo.autoUpdateReason && (
-                    <span className="text-muted-foreground">
-                      {updateInfo.autoUpdateReason}
-                    </span>
-                  )}
+            <dl className="grid grid-cols-2 divide-y divide-border-subtle sm:grid-cols-3 md:grid-cols-6 md:divide-x md:divide-y-0">
+              {(
+                [
+                  ['会话', status?.conversationsCount ?? 0],
+                  ['消息', status?.messagesCount ?? 0],
+                  ['人物', status?.peopleCount ?? 0],
+                  ['群梗', status?.loreCount ?? 0],
+                  ['话题', status?.episodesCount ?? 0],
+                  ['定时任务', status?.routinesCount ?? 0],
+                ] as const
+              ).map(([label, value]) => (
+                <div
+                  key={label}
+                  className="flex flex-col gap-0.5 px-5 py-3.5"
+                >
+                  <dt className="text-[11px] text-muted-foreground">{label}</dt>
+                  <dd className="font-mono text-base font-medium tabular-nums text-foreground">
+                    {value}
+                  </dd>
                 </div>
-
-                <div className="flex shrink-0 items-center gap-2">
-                  {updateInfo.canAutoUpdate ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      disabled={applyingUpdate || restartingAfterUpdate}
-                      onClick={() => void handleApplyUpdate()}
-                    >
-                      {applyingUpdate || restartingAfterUpdate ? (
-                        <LoaderCircle
-                          className="animate-spin"
-                          data-icon="inline-start"
-                        />
-                      ) : (
-                        <ArrowUp data-icon="inline-start" />
-                      )}
-                      {restartingAfterUpdate
-                        ? '重启中…'
-                        : applyingUpdate
-                          ? '下载更新中…'
-                          : '立即更新并重启'}
-                    </Button>
-                  ) : (
-                    <Button asChild variant="outline" size="sm">
-                      <a
-                        href={updateInfo.releaseUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        前往下载
-                      </a>
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
+              ))}
+            </dl>
 
             {status?.channels.map((ch, idx) => {
               const online = ch.enabled && ch.status === 'connected'
@@ -494,6 +431,124 @@ export function SystemPage({
                     </span>
                   </div>
                 ))}
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* Section 4: About & Updates */}
+        <section className="flex flex-col gap-3">
+          <h2 className="text-xs font-medium tracking-wide text-muted-foreground">
+            关于
+          </h2>
+
+          <div className="flex flex-col divide-y divide-border-subtle rounded-xl border border-border bg-card">
+            <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="text-sm font-medium text-foreground">
+                  BeBot
+                </span>
+                <Badge
+                  variant="secondary"
+                  className="h-5 rounded px-1.5 font-mono text-[11px] font-normal text-foreground"
+                >
+                  v{status?.version ?? '0.1.3'}
+                </Badge>
+                <a
+                  href="https://github.com/zxzxovo/bebot"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                >
+                  GitHub · MIT
+                </a>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {updateInfo && !updateInfo.hasUpdate && (
+                  <Badge
+                    variant="secondary"
+                    className="h-5 gap-1 rounded px-1.5 text-[11px] font-normal text-muted-foreground"
+                  >
+                    <CircleCheck className="size-3 text-status-ok" />
+                    已是最新
+                  </Badge>
+                )}
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={checkingUpdate || applyingUpdate || restartingAfterUpdate}
+                  onClick={() => void handleCheckUpdate()}
+                >
+                  {checkingUpdate && (
+                    <LoaderCircle
+                      className="animate-spin"
+                      data-icon="inline-start"
+                    />
+                  )}
+                  {checkingUpdate ? '检查中…' : '检查更新'}
+                </Button>
+              </div>
+            </div>
+
+            {updateInfo?.hasUpdate && (
+              <div className="flex flex-col gap-2.5 bg-muted/25 px-5 py-3 text-xs sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 flex-col gap-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-foreground">
+                      发现新版本 v{updateInfo.latestVersion}
+                    </span>
+                    <a
+                      href={updateInfo.releaseUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                    >
+                      查看更新说明
+                    </a>
+                  </div>
+                  {!updateInfo.canAutoUpdate && updateInfo.autoUpdateReason && (
+                    <span className="text-muted-foreground">
+                      {updateInfo.autoUpdateReason}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex shrink-0 items-center gap-2">
+                  {updateInfo.canAutoUpdate ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={applyingUpdate || restartingAfterUpdate}
+                      onClick={() => void handleApplyUpdate()}
+                    >
+                      {applyingUpdate || restartingAfterUpdate ? (
+                        <LoaderCircle
+                          className="animate-spin"
+                          data-icon="inline-start"
+                        />
+                      ) : (
+                        <ArrowUp data-icon="inline-start" />
+                      )}
+                      {restartingAfterUpdate
+                        ? '重启中…'
+                        : applyingUpdate
+                          ? '下载更新中…'
+                          : '立即更新并重启'}
+                    </Button>
+                  ) : (
+                    <Button asChild variant="outline" size="sm">
+                      <a
+                        href={updateInfo.releaseUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                      >
+                        前往下载
+                      </a>
+                    </Button>
+                  )}
+                </div>
               </div>
             )}
           </div>

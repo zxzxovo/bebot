@@ -889,6 +889,7 @@ pub struct SoulConfigDto {
     pub boundaries: String,
     pub quiet_hours_start: Option<String>,
     pub quiet_hours_end: Option<String>,
+    pub max_tool_rounds: i32,
     pub updated_at: String,
 }
 
@@ -902,6 +903,8 @@ pub struct UpdateSoulConfigRequest {
     pub boundaries: String,
     pub quiet_hours_start: Option<String>,
     pub quiet_hours_end: Option<String>,
+    #[serde(default)]
+    pub max_tool_rounds: Option<i32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

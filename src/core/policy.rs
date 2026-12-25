@@ -345,6 +345,7 @@ mod tests {
             boundaries: String::new(),
             quiet_hours_start: quiet_start.map(ToString::to_string),
             quiet_hours_end: quiet_end.map(ToString::to_string),
+            max_tool_rounds: 8,
             updated_at: String::new(),
         }
     }

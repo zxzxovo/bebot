@@ -39,6 +39,8 @@ interface SoulCapabilitiesTabProps {
   tools: ToolSettingDto[]
   routines: RoutineDto[]
   conversations: ConversationDto[]
+  maxToolRounds: number
+  onSaveMaxToolRounds: (rounds: number) => Promise<void>
   onGoConnections?: () => void
   onToggleTool: (name: string, enabled: boolean) => void
   onUpdateToolConfig: (
@@ -263,6 +265,8 @@ export function SoulCapabilitiesTab({
   tools,
   routines,
   conversations,
+  maxToolRounds,
+  onSaveMaxToolRounds,
   onGoConnections,
   onToggleTool,
   onUpdateToolConfig,
@@ -274,8 +278,38 @@ export function SoulCapabilitiesTab({
   onDeleteRoutine,
 }: SoulCapabilitiesTabProps) {
   const [expandedTools, setExpandedTools] = useState<Record<string, boolean>>({})
+  const [roundsDraft, setRoundsDraft] = useState<string | null>(null)
+  const [savingRounds, setSavingRounds] = useState(false)
+
   const toggleToolConfig = (name: string) => {
     setExpandedTools((prev) => ({ ...prev, [name]: !prev[name] }))
+  }
+
+  const commitMaxToolRounds = async () => {
+    if (roundsDraft === null || savingRounds) return
+    const parsed = parseIntField(roundsDraft, {
+      min: 1,
+      max: 20,
+      label: '单次最大调用轮次',
+    })
+    if (!parsed.ok) {
+      toast.error(parsed.message)
+      setRoundsDraft(null)
+      return
+    }
+    if (parsed.value === maxToolRounds) {
+      setRoundsDraft(null)
+      return
+    }
+    setSavingRounds(true)
+    try {
+      await onSaveMaxToolRounds(parsed.value)
+      setRoundsDraft(null)
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存工具调用轮次失败')
+    } finally {
+      setSavingRounds(false)
+    }
   }
 
   return (
@@ -337,6 +371,35 @@ export function SoulCapabilitiesTab({
                 </div>
               )
             })}
+
+            <div className="flex items-center justify-between gap-4 px-5 py-3.5">
+              <div className="flex min-w-0 items-center gap-1.5">
+                <label
+                  htmlFor="soul-max-tool-rounds"
+                  className="text-sm font-medium text-foreground"
+                >
+                  单次最大调用轮次
+                </label>
+                <InfoTip content="单次回复中允许连续调用工具的最大轮数（默认 8，范围 1–20）。达到上限后模型会直接汇总已有结果作答，避免陷入重试循环。" />
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <Input
+                  id="soul-max-tool-rounds"
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={roundsDraft ?? String(maxToolRounds)}
+                  disabled={savingRounds}
+                  onChange={(e) => setRoundsDraft(e.target.value)}
+                  onBlur={() => void commitMaxToolRounds()}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') e.currentTarget.blur()
+                  }}
+                  className="h-8 w-20 bg-background text-right font-mono text-xs tabular-nums"
+                />
+                <span className="text-xs text-muted-foreground">轮</span>
+              </div>
+            </div>
           </div>
         </section>
 

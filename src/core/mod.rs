@@ -16,7 +16,9 @@ use chrono::Local;
 use futures_util::{Stream, StreamExt};
 
 use crate::core::channel::{InboundMessage, OutboundMention, OutboundPart, split_mentions};
-use crate::core::live::{LiveDirectiveFilter, LiveReplyGuard, LiveReplyHub};
+use crate::core::live::{
+    LiveDirectiveFilter, LiveReplyGuard, LiveReplyHub, StreamLeakFilter, strip_leaked_tool_markup,
+};
 use crate::core::llm::{ChatTurn, LlmGateway, LlmRequest, LlmStreamEvent, LlmToolCall};
 use crate::core::media::{ImageBudget, MediaStore, role_uses_images};
 use crate::core::memory::{
@@ -29,7 +31,7 @@ use crate::core::policy::{
 use crate::core::tool::{ToolContext, ToolInvocationSource, ToolRegistry, truncate_chars};
 use crate::db::soul::{
     CONTEXT_HISTORY_LIMIT_INHERIT, CONTEXT_HISTORY_LIMIT_MAX, RoutineRecord, TOOL_GENERATE_IMAGE,
-    normalize_context_history_limit,
+    normalize_context_history_limit, normalize_max_tool_rounds,
 };
 use crate::db::{ConversationRecord, Db};
 use crate::error::{AppError, AppResult};
@@ -39,8 +41,12 @@ use crate::types::{
     quote_snippet,
 };
 
-const MAX_TOOL_ROUNDS: usize = 4;
+#[cfg(test)]
+const MAX_TOOL_ROUNDS: usize = crate::db::soul::DEFAULT_MAX_TOOL_ROUNDS as usize;
 const IMAGE_TOKEN_ESTIMATE: usize = 800;
+const LEAKED_TOOL_MARKUP_RECOVERY_PROMPT: &str =
+    "请不要输出任何工具调用标记或内部标签，直接基于已有信息用自然语言回复；如果查询失败请如实说明。";
+const LEAKED_TOOL_MARKUP_FALLBACK: &str = "刚才调用工具查询时出了点小状况，稍后再试一次吧。";
 const MAX_PROMPT_MENTION_PARTICIPANTS: usize = 20;
 
 #[derive(Debug, Default)]
@@ -382,8 +388,13 @@ fn enter_answer_only_round(req: &mut LlmRequest, answer_only_prompt: &str) {
 
 /// Prepare one tool round on `req` and report whether it is the last allowed one, which
 /// answers only and never executes a tool call.
-fn enter_tool_round(round: usize, req: &mut LlmRequest, answer_only_prompt: &str) -> bool {
-    let final_round = round == MAX_TOOL_ROUNDS;
+fn enter_tool_round(
+    round: usize,
+    max_tool_rounds: usize,
+    req: &mut LlmRequest,
+    answer_only_prompt: &str,
+) -> bool {
+    let final_round = round == max_tool_rounds;
     if final_round {
         enter_answer_only_round(req, answer_only_prompt);
     }
@@ -522,6 +533,7 @@ impl Brain {
         policy: Option<&ChatPolicyDto>,
         retrieved: &RetrievedMemory,
         has_tools: bool,
+        tools_exhausted: bool,
         has_images: bool,
         has_quotes: bool,
         mentionable_labels: &[String],
@@ -567,7 +579,11 @@ impl Brain {
         }
         if has_tools {
             prompt.push_str(
-                "你配备了实用工具（联网搜索、网页浏览、生图、记忆读写、定时任务）。需要时直接自然调用，不要向用户暴露内部参数名；如果调用了生图工具，回复中请原样保留返回的 Markdown 图片链接。\n",
+                "你配备了实用工具（联网搜索、网页浏览、生图、记忆读写、定时任务）。需要时直接自然调用，不要向用户暴露内部参数名；如果调用了生图工具，回复中请原样保留返回的 Markdown 图片链接；同一工具连续失败时不要反复重试相同请求，请换关键词或如实说明。\n",
+            );
+        } else if tools_exhausted {
+            prompt.push_str(
+                "工具调用次数已用完，本轮严禁再调用任何工具或输出任何工具调用标记（如 DSML、tool_call 标签等），请直接基于已有信息用自然语言回复；如果查询失败请如实简短说明。\n",
             );
         }
         if has_images {
@@ -721,6 +737,7 @@ impl Brain {
             policy,
             &retrieved,
             !tool_specs.is_empty(),
+            false,
             has_images,
             has_quotes,
             &conv_mentions.prompt_labels,
@@ -732,6 +749,7 @@ impl Brain {
             policy,
             &retrieved,
             false,
+            !tool_specs.is_empty(),
             has_images,
             has_quotes,
             &conv_mentions.prompt_labels,
@@ -905,9 +923,11 @@ impl Brain {
                 memory_refs: &retrieved.refs,
             };
             let mut state = ToolLoopState::default();
+            let max_tool_rounds = normalize_max_tool_rounds(soul.max_tool_rounds) as usize;
+            let mut saw_leaked_markup = false;
 
-            for round in 0..=MAX_TOOL_ROUNDS {
-                let final_round = enter_tool_round(round, &mut req, &answer_only_prompt);
+            for round in 0..=max_tool_rounds {
+                let final_round = enter_tool_round(round, max_tool_rounds, &mut req, &answer_only_prompt);
 
                 let mut delta_stream = match brain.llm.chat_stream(req.clone()).await {
                     Ok(s) => s,
@@ -926,12 +946,16 @@ impl Brain {
                 let mut round_text = String::new();
                 let mut pending_calls: Vec<LlmToolCall> = Vec::new();
                 let mut stream_error: Option<AppError> = None;
+                let mut leak_filter = StreamLeakFilter::new();
 
                 while let Some(ev_res) = delta_stream.next().await {
                     match ev_res {
                         Ok(LlmStreamEvent::TextDelta(delta)) => {
                             round_text.push_str(&delta);
-                            yield BrainStreamEvent::Delta(delta);
+                            let safe = leak_filter.push(&delta);
+                            if !safe.is_empty() {
+                                yield BrainStreamEvent::Delta(safe);
+                            }
                         }
                         Ok(LlmStreamEvent::ToolCalls(calls)) => {
                             pending_calls.extend(calls);
@@ -942,9 +966,14 @@ impl Brain {
                         }
                     }
                 }
+                let leak_tail = leak_filter.finish();
+                if !leak_tail.is_empty() {
+                    yield BrainStreamEvent::Delta(leak_tail);
+                }
 
                 if let Some(err) = stream_error {
-                    let partial = merge_partial_text(&state.final_text, &round_text);
+                    let (clean_round, _) = strip_leaked_tool_markup(&round_text);
+                    let partial = merge_partial_text(&state.final_text, &clean_round);
                     brain.persist_interrupted_reply(
                         &reply,
                         &partial,
@@ -955,24 +984,34 @@ impl Brain {
                     return;
                 }
 
+                let (clean_round, leaked) = strip_leaked_tool_markup(&round_text);
+                if leaked || leak_filter.had_leak() {
+                    saw_leaked_markup = true;
+                    tracing::warn!(
+                        conversation_id = %conversation_id,
+                        round,
+                        "stripped leaked model tool-call markup from web reply"
+                    );
+                }
+
                 if final_round {
                     // The last allowed round answers only; tool calls returned here are
                     // never executed.
-                    append_round_text(&mut state.final_text, &round_text);
+                    append_round_text(&mut state.final_text, &clean_round);
                     break;
                 }
 
                 if pending_calls.is_empty() {
-                    append_round_text(&mut state.final_text, &round_text);
+                    append_round_text(&mut state.final_text, &clean_round);
                     break;
                 }
 
-                if !round_text.trim().is_empty() {
-                    state.append_trimmed_text(&round_text);
+                if !clean_round.trim().is_empty() {
+                    state.append_trimmed_text(&clean_round);
                     yield BrainStreamEvent::Delta("\n".to_string());
                 }
 
-                state.push_assistant_tool_turn(&mut req, round_text, &pending_calls);
+                state.push_assistant_tool_turn(&mut req, clean_round, &pending_calls);
 
                 for call in pending_calls {
                     let label = brain.tools.label_for(&call.name);
@@ -999,6 +1038,36 @@ impl Brain {
                     });
 
                     state.record_tool_result(&mut req, call.id, &result_json, dto);
+                }
+            }
+
+            // If the entire reply was leaked tool-call markup (e.g. malformed DeepSeek DSML),
+            // attempt one clean answer-only recovery pass instead of emitting raw markup.
+            if saw_leaked_markup && state.final_text.trim().is_empty() && state.media_paths.is_empty() {
+                enter_answer_only_round(&mut req, &answer_only_prompt);
+                req.messages.push(ChatTurn::text("user", LEAKED_TOOL_MARKUP_RECOVERY_PROMPT));
+                if let Ok(mut retry_stream) = brain.llm.chat_stream(req.clone()).await {
+                    let mut retry_text = String::new();
+                    let mut retry_filter = StreamLeakFilter::new();
+                    while let Some(Ok(ev)) = retry_stream.next().await {
+                        if let LlmStreamEvent::TextDelta(delta) = ev {
+                            retry_text.push_str(&delta);
+                            let safe = retry_filter.push(&delta);
+                            if !safe.is_empty() {
+                                yield BrainStreamEvent::Delta(safe);
+                            }
+                        }
+                    }
+                    let tail = retry_filter.finish();
+                    if !tail.is_empty() {
+                        yield BrainStreamEvent::Delta(tail);
+                    }
+                    let (clean_retry, _) = strip_leaked_tool_markup(&retry_text);
+                    append_round_text(&mut state.final_text, &clean_retry);
+                }
+                if state.final_text.trim().is_empty() {
+                    append_round_text(&mut state.final_text, LEAKED_TOOL_MARKUP_FALLBACK);
+                    yield BrainStreamEvent::Delta(LEAKED_TOOL_MARKUP_FALLBACK.to_string());
                 }
             }
 
@@ -1040,6 +1109,7 @@ impl Brain {
         &self,
         mut req: LlmRequest,
         answer_only_prompt: &str,
+        max_tool_rounds: usize,
         tool_ctx: &ToolContext,
         reply: &ReplySink<'_>,
         live: &LiveReplyGuard,
@@ -1047,9 +1117,11 @@ impl Brain {
         let mut state = ToolLoopState::default();
         let mut directive_filter = LiveDirectiveFilter::new();
         let mut emitted_any_live_text = false;
+        let mut saw_leaked_markup = false;
 
-        for round in 0..=MAX_TOOL_ROUNDS {
-            let final_round = enter_tool_round(round, &mut req, answer_only_prompt);
+        for round in 0..=max_tool_rounds {
+            let final_round = enter_tool_round(round, max_tool_rounds, &mut req, answer_only_prompt);
+            let mut leak_filter = StreamLeakFilter::new();
 
             let (round_text, pending_calls) = if self.llm.prefers_inbound_stream() {
                 let mut delta_stream = match self.llm.chat_stream(req.clone()).await {
@@ -1072,7 +1144,8 @@ impl Brain {
                     match ev_res {
                         Ok(LlmStreamEvent::TextDelta(delta)) => {
                             round_text.push_str(&delta);
-                            let visible = directive_filter.push(&delta);
+                            let safe = leak_filter.push(&delta);
+                            let visible = directive_filter.push(&safe);
                             if !visible.is_empty() {
                                 emitted_any_live_text = true;
                                 live.append_delta(&visible);
@@ -1087,9 +1160,16 @@ impl Brain {
                         }
                     }
                 }
+                let leak_tail = leak_filter.finish();
+                let visible_tail = directive_filter.push(&leak_tail);
+                if !visible_tail.is_empty() {
+                    emitted_any_live_text = true;
+                    live.append_delta(&visible_tail);
+                }
 
                 if let Some(err) = stream_error {
-                    let partial = merge_partial_text(&state.final_text, &round_text);
+                    let (clean_round, _) = strip_leaked_tool_markup(&round_text);
+                    let partial = merge_partial_text(&state.final_text, &clean_round);
                     let persisted =
                         self.persist_interrupted_reply(reply, &partial, &state, &err.to_string());
                     return Err((err, persisted));
@@ -1108,7 +1188,8 @@ impl Brain {
                         return Err((err, persisted));
                     }
                 };
-                let visible = directive_filter.push(&turn.text);
+                let (clean_live, _) = strip_leaked_tool_markup(&turn.text);
+                let visible = directive_filter.push(&clean_live);
                 if !visible.is_empty() {
                     emitted_any_live_text = true;
                     live.append_delta(&visible);
@@ -1116,18 +1197,28 @@ impl Brain {
                 (turn.text, turn.tool_calls)
             };
 
+            let (clean_round, leaked) = strip_leaked_tool_markup(&round_text);
+            if leaked || leak_filter.had_leak() {
+                saw_leaked_markup = true;
+                tracing::warn!(
+                    conversation_id = %reply.conversation_id,
+                    round,
+                    "stripped leaked model tool-call markup from inbound reply"
+                );
+            }
+
             if final_round || pending_calls.is_empty() {
-                state.append_trimmed_text(&round_text);
+                state.append_trimmed_text(&clean_round);
                 break;
             }
 
-            if !round_text.trim().is_empty() {
-                state.append_trimmed_text(&round_text);
+            if !clean_round.trim().is_empty() {
+                state.append_trimmed_text(&clean_round);
                 if emitted_any_live_text {
                     live.append_delta("\n");
                 }
             }
-            state.push_assistant_tool_turn(&mut req, round_text, &pending_calls);
+            state.push_assistant_tool_turn(&mut req, clean_round, &pending_calls);
 
             for call in pending_calls {
                 let label = self.tools.label_for(&call.name);
@@ -1160,6 +1251,59 @@ impl Brain {
             live.append_delta(&tail);
         }
 
+        // Recovery: if the model emitted ONLY leaked tool-call markup, retry once answer-only.
+        if saw_leaked_markup && state.final_text.trim().is_empty() && state.media_paths.is_empty() {
+            enter_answer_only_round(&mut req, answer_only_prompt);
+            req.messages
+                .push(ChatTurn::text("user", LEAKED_TOOL_MARKUP_RECOVERY_PROMPT));
+            let recovered = if self.llm.prefers_inbound_stream() {
+                match self.llm.chat_stream(req.clone()).await {
+                    Ok(mut retry_stream) => {
+                        let mut retry_text = String::new();
+                        let mut retry_leak = StreamLeakFilter::new();
+                        let mut retry_dir = LiveDirectiveFilter::new();
+                        while let Some(Ok(ev)) = retry_stream.next().await {
+                            if let LlmStreamEvent::TextDelta(delta) = ev {
+                                retry_text.push_str(&delta);
+                                let safe = retry_leak.push(&delta);
+                                let vis = retry_dir.push(&safe);
+                                if !vis.is_empty() {
+                                    live.append_delta(&vis);
+                                }
+                            }
+                        }
+                        let tail = retry_dir.push(&retry_leak.finish());
+                        if !tail.is_empty() {
+                            live.append_delta(&tail);
+                        }
+                        let tail2 = retry_dir.finish();
+                        if !tail2.is_empty() {
+                            live.append_delta(&tail2);
+                        }
+                        strip_leaked_tool_markup(&retry_text).0
+                    }
+                    Err(_) => String::new(),
+                }
+            } else {
+                match self.llm.chat_complete_turn(req.clone()).await {
+                    Ok(turn) => {
+                        let (clean, _) = strip_leaked_tool_markup(&turn.text);
+                        if !clean.is_empty() {
+                            live.append_delta(&clean);
+                        }
+                        clean
+                    }
+                    Err(_) => String::new(),
+                }
+            };
+            if !recovered.trim().is_empty() {
+                state.append_trimmed_text(&recovered);
+            } else {
+                state.append_trimmed_text(LEAKED_TOOL_MARKUP_FALLBACK);
+                live.append_delta(LEAKED_TOOL_MARKUP_FALLBACK);
+            }
+        }
+
         let reply_text = state.final_text.trim().to_string();
         if reply_text.is_empty() && state.media_paths.is_empty() && !state.recorded_tools.is_empty()
         {
@@ -1179,13 +1323,15 @@ impl Brain {
         &self,
         mut req: LlmRequest,
         answer_only_prompt: &str,
+        max_tool_rounds: usize,
         tool_ctx: &ToolContext,
         reply: &ReplySink<'_>,
     ) -> AppResult<(String, Vec<ToolCallDto>, Vec<String>)> {
         let mut state = ToolLoopState::default();
+        let mut saw_leaked_markup = false;
 
-        for round in 0..=MAX_TOOL_ROUNDS {
-            let final_round = enter_tool_round(round, &mut req, answer_only_prompt);
+        for round in 0..=max_tool_rounds {
+            let final_round = enter_tool_round(round, max_tool_rounds, &mut req, answer_only_prompt);
 
             let turn = match self.llm.chat_complete_turn(req.clone()).await {
                 Ok(turn) => turn,
@@ -1195,13 +1341,18 @@ impl Brain {
                 }
             };
 
+            let (clean_text, leaked) = strip_leaked_tool_markup(&turn.text);
+            if leaked {
+                saw_leaked_markup = true;
+            }
+
             if final_round || turn.tool_calls.is_empty() {
-                state.append_trimmed_text(&turn.text);
+                state.append_trimmed_text(&clean_text);
                 break;
             }
 
-            state.append_trimmed_text(&turn.text);
-            state.push_assistant_tool_turn(&mut req, turn.text, &turn.tool_calls);
+            state.append_trimmed_text(&clean_text);
+            state.push_assistant_tool_turn(&mut req, clean_text, &turn.tool_calls);
 
             for call in turn.tool_calls {
                 let (result_json, dto, mut paths) = self
@@ -1210,6 +1361,16 @@ impl Brain {
                     .await;
                 state.media_paths.append(&mut paths);
                 state.record_tool_result(&mut req, call.id, &result_json, dto);
+            }
+        }
+
+        if saw_leaked_markup && state.final_text.trim().is_empty() && state.media_paths.is_empty() {
+            enter_answer_only_round(&mut req, answer_only_prompt);
+            req.messages
+                .push(ChatTurn::text("user", LEAKED_TOOL_MARKUP_RECOVERY_PROMPT));
+            if let Ok(turn) = self.llm.chat_complete_turn(req.clone()).await {
+                let (clean, _) = strip_leaked_tool_markup(&turn.text);
+                state.append_trimmed_text(&clean);
             }
         }
 
@@ -1406,8 +1567,16 @@ impl Brain {
             memory_refs: &retrieved.refs,
         };
 
+        let max_tool_rounds = normalize_max_tool_rounds(soul.max_tool_rounds) as usize;
         let (raw_reply_text, recorded_tools, media_paths) = match self
-            .run_inbound_tool_loop(req, &answer_only_prompt, &tool_ctx, &reply_sink, &live_guard)
+            .run_inbound_tool_loop(
+                req,
+                &answer_only_prompt,
+                max_tool_rounds,
+                &tool_ctx,
+                &reply_sink,
+                &live_guard,
+            )
             .await
         {
             Ok(res) => res,
@@ -1497,6 +1666,7 @@ impl Brain {
             !tool_specs.is_empty(),
             false,
             false,
+            false,
             &conv_mentions.prompt_labels,
             false,
         );
@@ -1506,6 +1676,7 @@ impl Brain {
             None,
             &retrieved,
             false,
+            !tool_specs.is_empty(),
             false,
             false,
             &conv_mentions.prompt_labels,
@@ -1539,8 +1710,15 @@ impl Brain {
             memory_refs: &retrieved.refs,
         };
 
+        let max_tool_rounds = normalize_max_tool_rounds(soul.max_tool_rounds) as usize;
         let (reply_text, recorded_tools, media_paths) = self
-            .run_complete_tool_loop(req, &answer_only_prompt, &tool_ctx, &reply_sink)
+            .run_complete_tool_loop(
+                req,
+                &answer_only_prompt,
+                max_tool_rounds,
+                &tool_ctx,
+                &reply_sink,
+            )
             .await?;
         let final_text = if reply_text.is_empty() {
             format!("⏰ {}", routine.name)
@@ -4229,5 +4407,48 @@ mod tests {
         assert!(saw_error, "stream failure must broadcast live error event");
         let conv = db.list_conversations().unwrap().pop().unwrap();
         assert!(brain.live().snapshot(&conv.id).is_none());
+    }
+
+    #[tokio::test]
+    async fn custom_max_tool_rounds_and_dsml_leak_recovery() {
+        let leaked_dsml = "<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"web_fetch\">\n<｜DSML｜ parameter name=\"url\" string=\"true\">https://example.test</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        // Configure max_tool_rounds = 2; model calls tool twice, then leaks pure DSML on final round,
+        // and recovers cleanly on the automatic answer-only retry.
+        let steps = vec![
+            complete_tool_calls(single_call(), ""),
+            complete_tool_calls(single_call(), ""),
+            complete_text(leaked_dsml),
+            complete_text("刚才查网页没成功，稍后再帮你看。"),
+        ];
+        let (db, gateway, brain, calls, _inputs, media) = harness("custom-rounds-dsml", steps);
+        let current = db.get_soul_config().unwrap();
+        assert_eq!(current.max_tool_rounds, 8);
+        db.update_soul_config(&crate::types::UpdateSoulConfigRequest {
+            bot_name: current.bot_name,
+            persona: current.persona,
+            speaking_style: current.speaking_style,
+            boundaries: current.boundaries,
+            quiet_hours_start: current.quiet_hours_start,
+            quiet_hours_end: current.quiet_hours_end,
+            max_tool_rounds: Some(2),
+        })
+        .unwrap();
+
+        let reply = brain
+            .handle_inbound(private_inbound("查一下这篇论文"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "custom max_tool_rounds=2 must cap tool calls");
+        assert_eq!(reply.content, "刚才查网页没成功，稍后再帮你看。");
+        assert!(!reply.content.contains("DSML"));
+
+        let requests = gateway.requests();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[2].tools.is_empty());
+        assert!(requests[2].system_prompt.contains("工具调用次数已用完"));
+        assert!(requests[3].tools.is_empty());
+
+        let _ = std::fs::remove_dir_all(media.dir());
     }
 }

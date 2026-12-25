@@ -339,6 +339,319 @@ impl LiveDirectiveFilter {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeakKind {
+    DsmlFullwidth,
+    DsmlAscii,
+    ToolCallsSection,
+    ToolCallXml,
+}
+
+const LEAK_OPEN_MARKERS: [(&str, LeakKind); 4] = [
+    ("<｜DSML｜", LeakKind::DsmlFullwidth),
+    ("<|DSML|", LeakKind::DsmlAscii),
+    ("<|tool_calls_section_begin|>", LeakKind::ToolCallsSection),
+    ("<tool_call>", LeakKind::ToolCallXml),
+];
+
+fn match_leak_open(slice: &str) -> Option<(LeakKind, usize)> {
+    for (marker, kind) in LEAK_OPEN_MARKERS {
+        if slice.starts_with(marker) {
+            return Some((kind, marker.len()));
+        }
+    }
+    if let Some(rest) = slice.strip_prefix("<tool_call")
+        && rest.starts_with(|c: char| c.is_ascii_whitespace())
+    {
+        return Some((LeakKind::ToolCallXml, "<tool_call".len()));
+    }
+    None
+}
+
+fn find_tag_end(slice: &str) -> Option<usize> {
+    slice.find('>').map(|pos| pos + 1)
+}
+
+/// Advance past a leaked tool-call block starting at index 0 of `slice`.
+/// Supports nested DSML tags (`<｜DSML｜ calls><｜DSML｜ invoke>...</｜DSML｜ invoke></｜DSML｜ calls>`)
+/// and unclosed truncated blocks (consumed to EOF).
+fn consume_leaked_block(slice: &str, kind: LeakKind, open_len: usize) -> usize {
+    match kind {
+        LeakKind::DsmlFullwidth | LeakKind::DsmlAscii => {
+            let (open_pat, close_pat) = if kind == LeakKind::DsmlFullwidth {
+                ("<｜DSML｜", "</｜DSML｜")
+            } else {
+                ("<|DSML|", "</|DSML|")
+            };
+            let mut pos = match find_tag_end(&slice[open_len..]) {
+                Some(end) => open_len + end,
+                None => return slice.len(),
+            };
+            let mut depth = 1usize;
+            while pos < slice.len() && depth > 0 {
+                let rem = &slice[pos..];
+                if rem.starts_with(open_pat) {
+                    depth += 1;
+                    pos += match find_tag_end(&rem[open_pat.len()..]) {
+                        Some(end) => open_pat.len() + end,
+                        None => return slice.len(),
+                    };
+                } else if rem.starts_with(close_pat) {
+                    depth = depth.saturating_sub(1);
+                    pos += match find_tag_end(&rem[close_pat.len()..]) {
+                        Some(end) => close_pat.len() + end,
+                        None => return slice.len(),
+                    };
+                } else {
+                    pos += rem.chars().next().map(char::len_utf8).unwrap_or(1);
+                }
+            }
+            pos
+        }
+        LeakKind::ToolCallsSection => {
+            const END: &str = "<|tool_calls_section_end|>";
+            match slice[open_len..].find(END) {
+                Some(rel) => open_len + rel + END.len(),
+                None => slice.len(),
+            }
+        }
+        LeakKind::ToolCallXml => {
+            const END: &str = "</tool_call>";
+            match slice[open_len..].find(END) {
+                Some(rel) => open_len + rel + END.len(),
+                None => slice.len(),
+            }
+        }
+    }
+}
+
+/// Strip leaked model-internal tool-call markup (DeepSeek `<｜DSML｜...>`, `<|DSML|...>`,
+/// `<|tool_calls_section_begin|>...`, `<tool_call>...</tool_call>`) from assistant output.
+/// Returns `(cleaned_text, had_leak)`.
+pub fn strip_leaked_tool_markup(raw: &str) -> (String, bool) {
+    if !raw.contains('<') {
+        return (raw.to_string(), false);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut had_leak = false;
+    let mut idx = 0usize;
+
+    while idx < raw.len() {
+        let rest = &raw[idx..];
+        if let Some((kind, open_len)) = match_leak_open(rest) {
+            had_leak = true;
+            idx += consume_leaked_block(rest, kind, open_len);
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        idx += ch.len_utf8();
+    }
+
+    if !had_leak {
+        return (raw.to_string(), false);
+    }
+
+    // Collapse excessive blank lines left behind after stripping a block.
+    let mut collapsed = String::with_capacity(out.len());
+    let mut consecutive_newlines = 0usize;
+    for ch in out.trim().chars() {
+        if ch == '\n' {
+            consecutive_newlines += 1;
+            if consecutive_newlines <= 2 {
+                collapsed.push(ch);
+            }
+        } else {
+            consecutive_newlines = 0;
+            collapsed.push(ch);
+        }
+    }
+    (collapsed.trim().to_string(), true)
+}
+
+fn could_start_leak_marker(suffix: &str) -> bool {
+    if suffix.is_empty() {
+        return false;
+    }
+    for (marker, _) in LEAK_OPEN_MARKERS {
+        if marker.starts_with(suffix) {
+            return true;
+        }
+    }
+    "<tool_call ".starts_with(suffix)
+}
+
+/// Streaming filter that suppresses leaked tool-call markup (`<｜DSML｜...>`, `<tool_call>...`,
+/// etc.) in real time while passing normal text through with zero buffering delay.
+#[derive(Default)]
+pub struct StreamLeakFilter {
+    pending: String,
+    active_leak: Option<(LeakKind, usize)>,
+    had_leak: bool,
+}
+
+impl StreamLeakFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn had_leak(&self) -> bool {
+        self.had_leak
+    }
+
+    pub fn push(&mut self, chunk: &str) -> String {
+        if chunk.is_empty() {
+            return String::new();
+        }
+        self.pending.push_str(chunk);
+        self.drain(false)
+    }
+
+    pub fn finish(&mut self) -> String {
+        self.drain(true)
+    }
+
+    fn drain(&mut self, eof: bool) -> String {
+        let mut out = String::new();
+        loop {
+            if self.pending.is_empty() {
+                break;
+            }
+            if let Some((kind, depth)) = self.active_leak {
+                match kind {
+                    LeakKind::DsmlFullwidth | LeakKind::DsmlAscii => {
+                        let (open_pat, close_pat) = if kind == LeakKind::DsmlFullwidth {
+                            ("<｜DSML｜", "</｜DSML｜")
+                        } else {
+                            ("<|DSML|", "</|DSML|")
+                        };
+                        if depth == 0 {
+                            self.active_leak = None;
+                            continue;
+                        }
+                        if let Some(lt_pos) = self.pending.find('<') {
+                            if lt_pos > 0 {
+                                self.pending.drain(..lt_pos);
+                            }
+                            if self.pending.starts_with(open_pat) {
+                                if let Some(end) = find_tag_end(&self.pending[open_pat.len()..]) {
+                                    self.pending.drain(..open_pat.len() + end);
+                                    self.active_leak = Some((kind, depth + 1));
+                                    continue;
+                                }
+                                break;
+                            }
+                            if self.pending.starts_with(close_pat) {
+                                if let Some(end) = find_tag_end(&self.pending[close_pat.len()..]) {
+                                    self.pending.drain(..close_pat.len() + end);
+                                    let next_depth = depth.saturating_sub(1);
+                                    self.active_leak = if next_depth == 0 {
+                                        None
+                                    } else {
+                                        Some((kind, next_depth))
+                                    };
+                                    continue;
+                                }
+                                break;
+                            }
+                            if !eof
+                                && (open_pat.starts_with(&self.pending)
+                                    || close_pat.starts_with(&self.pending))
+                            {
+                                break;
+                            }
+                            // Drop `<` that is neither open nor close tag inside the leaked block.
+                            self.pending.drain(..1);
+                            continue;
+                        }
+                        self.pending.clear();
+                        break;
+                    }
+                    LeakKind::ToolCallsSection => {
+                        const END: &str = "<|tool_calls_section_end|>";
+                        if let Some(pos) = self.pending.find(END) {
+                            self.pending.drain(..pos + END.len());
+                            self.active_leak = None;
+                            continue;
+                        }
+                        if eof {
+                            self.pending.clear();
+                        } else if self.pending.len() > END.len() {
+                            let keep = self.pending.len() - END.len();
+                            let cut = (keep..self.pending.len())
+                                .find(|&i| self.pending.is_char_boundary(i))
+                                .unwrap_or(self.pending.len());
+                            self.pending.drain(..cut);
+                        }
+                        break;
+                    }
+                    LeakKind::ToolCallXml => {
+                        const END: &str = "</tool_call>";
+                        if let Some(pos) = self.pending.find(END) {
+                            self.pending.drain(..pos + END.len());
+                            self.active_leak = None;
+                            continue;
+                        }
+                        if eof {
+                            self.pending.clear();
+                        } else if self.pending.len() > END.len() {
+                            let keep = self.pending.len() - END.len();
+                            let cut = (keep..self.pending.len())
+                                .find(|&i| self.pending.is_char_boundary(i))
+                                .unwrap_or(self.pending.len());
+                            self.pending.drain(..cut);
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Not currently inside a leaked block: flush everything before the first `<`.
+            let Some(lt_pos) = self.pending.find('<') else {
+                out.push_str(&self.pending);
+                self.pending.clear();
+                break;
+            };
+            if lt_pos > 0 {
+                out.push_str(&self.pending[..lt_pos]);
+                self.pending.drain(..lt_pos);
+            }
+
+            if let Some((kind, open_len)) = match_leak_open(&self.pending) {
+                self.had_leak = true;
+                match kind {
+                    LeakKind::DsmlFullwidth | LeakKind::DsmlAscii => {
+                        if let Some(end) = find_tag_end(&self.pending[open_len..]) {
+                            self.pending.drain(..open_len + end);
+                            self.active_leak = Some((kind, 1));
+                            continue;
+                        }
+                        // Wait for closing `>` of the opening DSML tag (or drop at EOF).
+                        if eof {
+                            self.pending.clear();
+                        }
+                        break;
+                    }
+                    LeakKind::ToolCallsSection | LeakKind::ToolCallXml => {
+                        self.pending.drain(..open_len);
+                        self.active_leak = Some((kind, 1));
+                        continue;
+                    }
+                }
+            }
+
+            if !eof && could_start_leak_marker(&self.pending) {
+                break;
+            }
+
+            // Safe `<` (e.g. `<a>` or `1 < 2`): emit `<` and keep scanning.
+            out.push('<');
+            self.pending.drain(..1);
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +700,41 @@ mod tests {
             }
         }
         assert!(saw_error, "dropping an unfinished guard must notify subscribers");
+    }
+
+    #[test]
+    fn strips_nested_deepseek_dsml_and_other_leaked_tool_markup() {
+        let sample = r#"<｜DSML｜ calls>
+<｜DSML｜ invoke name="web_fetch">
+<｜DSML｜ parameter name="max_chars" string="false">1000</｜DSML｜ parameter>
+<｜DSML｜ parameter name="url" string="true">https://api.openalex.org/works</｜DSML｜ parameter>
+</｜DSML｜ invoke>
+</｜DSML｜ calls>"#;
+        assert_eq!(strip_leaked_tool_markup(sample), (String::new(), true));
+
+        let mixed = format!("我先帮你查一下\n{sample}\n查不到这篇论文。");
+        assert_eq!(
+            strip_leaked_tool_markup(&mixed),
+            ("我先帮你查一下\n\n查不到这篇论文。".to_string(), true)
+        );
+
+        // Normal angle brackets / code stay untouched.
+        assert_eq!(
+            strip_leaked_tool_markup("比较 a < b && b > c 以及 <code>hi</code>"),
+            ("比较 a < b && b > c 以及 <code>hi</code>".to_string(), false)
+        );
+
+        // Streaming filter suppresses char-by-char DSML chunks cleanly.
+        let mut filter = StreamLeakFilter::new();
+        let mut streamed = String::new();
+        for ch in mixed.chars() {
+            let mut buf = [0u8; 4];
+            streamed.push_str(&filter.push(ch.encode_utf8(&mut buf)));
+        }
+        streamed.push_str(&filter.finish());
+        assert!(filter.had_leak());
+        assert!(!streamed.contains("DSML"));
+        assert!(streamed.contains("我先帮你查一下"));
+        assert!(streamed.contains("查不到这篇论文。"));
     }
 }

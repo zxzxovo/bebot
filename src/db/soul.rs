@@ -18,6 +18,15 @@ const SETTING_CHAT_ACCESS_MODE: &str = "chat_access_mode";
 const SETTING_CHAT_MANUAL_LIST_MODE: &str = "chat_manual_list_mode";
 const SETTING_MEMORY_DIGEST_CONFIG: &str = "memory_digest_config_json";
 const SETTING_MEMORY_DIGEST_LAST_TIMER_AT: &str = "memory_digest_last_timer_at";
+const SETTING_MAX_TOOL_ROUNDS: &str = "max_tool_rounds";
+
+pub const DEFAULT_MAX_TOOL_ROUNDS: i32 = 8;
+pub const MAX_TOOL_ROUNDS_MIN: i32 = 1;
+pub const MAX_TOOL_ROUNDS_MAX: i32 = 20;
+
+pub fn normalize_max_tool_rounds(value: i32) -> i32 {
+    value.clamp(MAX_TOOL_ROUNDS_MIN, MAX_TOOL_ROUNDS_MAX)
+}
 
 #[derive(Debug, Clone)]
 pub struct DigestMessageRow {
@@ -252,6 +261,12 @@ impl Db {
     // ── Soul Config ──────────────────────────────────────────────────────────
 
     pub fn get_soul_config(&self) -> AppResult<SoulConfigDto> {
+        let max_tool_rounds = self
+            .get_setting(SETTING_MAX_TOOL_ROUNDS)?
+            .and_then(|raw| raw.trim().parse::<i32>().ok())
+            .map(normalize_max_tool_rounds)
+            .unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
+
         self.with_conn(|conn| {
             let row = conn
                 .query_row(
@@ -267,6 +282,7 @@ impl Db {
                             boundaries: r.get(3)?,
                             quiet_hours_start: r.get(4)?,
                             quiet_hours_end: r.get(5)?,
+                            max_tool_rounds,
                             updated_at: format_display_time(&updated),
                         })
                     },
@@ -280,6 +296,7 @@ impl Db {
                 boundaries: DEFAULT_BOUNDARIES.to_string(),
                 quiet_hours_start: None,
                 quiet_hours_end: None,
+                max_tool_rounds,
                 updated_at: "刚刚".to_string(),
             }))
         })
@@ -328,6 +345,15 @@ impl Db {
             )?;
             Ok(())
         })?;
+
+        if let Some(rounds) = req.max_tool_rounds {
+            if !(MAX_TOOL_ROUNDS_MIN..=MAX_TOOL_ROUNDS_MAX).contains(&rounds) {
+                return Err(AppError::BadRequest(format!(
+                    "单次最大工具调用轮次需在 {MAX_TOOL_ROUNDS_MIN}–{MAX_TOOL_ROUNDS_MAX} 之间"
+                )));
+            }
+            self.set_setting(SETTING_MAX_TOOL_ROUNDS, &rounds.to_string())?;
+        }
 
         self.get_soul_config()
     }
@@ -2181,6 +2207,7 @@ mod tests {
         let def = db.get_soul_config().unwrap();
         assert_eq!(def.bot_name, "BeBot");
         assert!(def.quiet_hours_start.is_none());
+        assert_eq!(def.max_tool_rounds, DEFAULT_MAX_TOOL_ROUNDS);
 
         let updated = db
             .update_soul_config(&UpdateSoulConfigRequest {
@@ -2190,10 +2217,26 @@ mod tests {
                 boundaries: "不说教".to_string(),
                 quiet_hours_start: Some("23:00".to_string()),
                 quiet_hours_end: Some("08:00".to_string()),
+                max_tool_rounds: Some(12),
             })
             .unwrap();
         assert_eq!(updated.bot_name, "小贝");
         assert_eq!(updated.quiet_hours_start.as_deref(), Some("23:00"));
+        assert_eq!(updated.max_tool_rounds, 12);
+
+        // Omitting max_tool_rounds keeps the previously configured value.
+        let kept = db
+            .update_soul_config(&UpdateSoulConfigRequest {
+                bot_name: "小贝".to_string(),
+                persona: "爱喝美式的毒舌损友".to_string(),
+                speaking_style: "极简口语".to_string(),
+                boundaries: "不说教".to_string(),
+                quiet_hours_start: Some("23:00".to_string()),
+                quiet_hours_end: Some("08:00".to_string()),
+                max_tool_rounds: None,
+            })
+            .unwrap();
+        assert_eq!(kept.max_tool_rounds, 12);
     }
 
     #[test]
