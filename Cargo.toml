@@ -1,6 +1,6 @@
 [package]
 name = "be_bot"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 description = "Cross-platform companion bot with layered memory, natural tool use, and an embedded control panel."
 license = "MIT"

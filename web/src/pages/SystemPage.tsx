@@ -237,7 +237,7 @@ export function SystemPage({
                 <div className="flex items-center gap-2">
                   <span className="size-2 rounded-full bg-status-ok" />
                   <span className="text-sm font-medium text-foreground">
-                    BeBot v{status?.version ?? '0.1.2'}
+                    BeBot v{status?.version ?? '0.1.3'}
                   </span>
                   {updateInfo && !updateInfo.hasUpdate && (
                     <Badge
