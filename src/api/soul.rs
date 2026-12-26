@@ -19,234 +19,79 @@ use crate::types::{
     UpsertRoutineRequest,
 };
 
-// ── Soul Config ──────────────────────────────────────────────────────────────
-
-pub async fn get_soul(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<SoulConfigDto>> {
-    Ok(Json(state.db.get_soul_config()?))
+pub async fn get_soul(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<SoulConfigDto>> {
+    Ok(Json(s.db.get_soul_config()?))
 }
-
-pub async fn update_soul(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpdateSoulConfigRequest>,
-) -> AppResult<Json<SoulConfigDto>> {
-    Ok(Json(state.db.update_soul_config(&req)?))
+pub async fn update_soul(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpdateSoulConfigRequest>) -> AppResult<Json<SoulConfigDto>> {
+    Ok(Json(s.db.update_soul_config(&req)?))
 }
-
-// ── Chat Policies & Access Control ───────────────────────────────────────────
-
-pub async fn get_chat_policies(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<ChatPolicyOverviewDto>> {
-    Ok(Json(state.db.get_chat_policy_overview()?))
+pub async fn get_chat_policies(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<ChatPolicyOverviewDto>> {
+    Ok(Json(s.db.get_chat_policy_overview()?))
 }
-
-pub async fn update_chat_access_config(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpdateChatAccessConfigRequest>,
-) -> AppResult<Json<ChatPolicyOverviewDto>> {
-    Ok(Json(state.db.update_chat_access_config(&req)?))
+pub async fn update_chat_access_config(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpdateChatAccessConfigRequest>) -> AppResult<Json<ChatPolicyOverviewDto>> {
+    Ok(Json(s.db.update_chat_access_config(&req)?))
 }
-
-pub async fn add_chat_access_entry(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<AddChatAccessEntryRequest>,
-) -> AppResult<Json<ChatPolicyOverviewDto>> {
-    Ok(Json(state.db.add_chat_access_entry(&req)?))
+pub async fn add_chat_access_entry(_a: AuthSession, State(s): State<AppState>, Json(req): Json<AddChatAccessEntryRequest>) -> AppResult<Json<ChatPolicyOverviewDto>> {
+    Ok(Json(s.db.add_chat_access_entry(&req)?))
 }
-
-pub async fn remove_chat_access_entry(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<ChatPolicyOverviewDto>> {
-    Ok(Json(state.db.remove_chat_access_entry(&id)?))
+pub async fn remove_chat_access_entry(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<ChatPolicyOverviewDto>> {
+    Ok(Json(s.db.remove_chat_access_entry(&id)?))
 }
-
-pub async fn update_chat_policy(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpdateChatPolicyRequest>,
-) -> AppResult<Json<ChatPolicyDto>> {
-    Ok(Json(state.db.update_chat_policy(&req)?))
+pub async fn update_chat_policy(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpdateChatPolicyRequest>) -> AppResult<Json<ChatPolicyDto>> {
+    Ok(Json(s.db.update_chat_policy(&req)?))
 }
-
-// ── Memory Digest Schedule ───────────────────────────────────────────────────
-
-pub async fn get_memory_digest_config(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<MemoryDigestConfigDto>> {
-    Ok(Json(state.db.get_memory_digest_config()?))
+pub async fn get_memory_digest_config(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<MemoryDigestConfigDto>> {
+    Ok(Json(s.db.get_memory_digest_config()?))
 }
-
-pub async fn update_memory_digest_config(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<MemoryDigestConfigDto>,
-) -> AppResult<Json<MemoryDigestConfigDto>> {
-    Ok(Json(state.db.update_memory_digest_config(&req)?))
+pub async fn update_memory_digest_config(_a: AuthSession, State(s): State<AppState>, Json(req): Json<MemoryDigestConfigDto>) -> AppResult<Json<MemoryDigestConfigDto>> {
+    Ok(Json(s.db.update_memory_digest_config(&req)?))
 }
-
-pub async fn trigger_memory_digest_now(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<TriggerMemoryDigestResponse>> {
-    Ok(Json(state.brain.digest().trigger_manual_all()?))
+pub async fn trigger_memory_digest_now(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<TriggerMemoryDigestResponse>> {
+    Ok(Json(s.brain.digest().trigger_manual_all()?))
 }
-
-pub async fn backfill_memory_digest(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<BackfillMemoryDigestRequest>,
-) -> AppResult<Json<BackfillMemoryDigestResponse>> {
-    let response = state
-        .brain
-        .digest()
-        .backfill_range(&req.conversation_id, &req.from, req.to.as_deref())
-        .await?;
-    Ok(Json(response))
+pub async fn backfill_memory_digest(_a: AuthSession, State(s): State<AppState>, Json(req): Json<BackfillMemoryDigestRequest>) -> AppResult<Json<BackfillMemoryDigestResponse>> {
+    Ok(Json(s.brain.digest().backfill_range(&req.conversation_id, &req.from, req.to.as_deref()).await?))
 }
-
-// ── Tool Settings ────────────────────────────────────────────────────────────
-
-pub async fn list_tools(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<ToolSettingDto>>> {
-    Ok(Json(list_tool_settings(&state.db, state.brain.tools())?))
+pub async fn list_tools(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<Vec<ToolSettingDto>>> {
+    Ok(Json(list_tool_settings(&s.db, s.brain.tools())?))
 }
-
-pub async fn update_tool(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(name): Path<String>,
-    payload: Result<Json<UpdateToolSettingRequest>, JsonRejection>,
-) -> AppResult<Json<Vec<ToolSettingDto>>> {
+pub async fn update_tool(_a: AuthSession, State(s): State<AppState>, Path(name): Path<String>, payload: Result<Json<UpdateToolSettingRequest>, JsonRejection>) -> AppResult<Json<Vec<ToolSettingDto>>> {
     let Json(req) = payload.map_err(|_| AppError::BadRequest("工具配置格式无效".into()))?;
-    Ok(Json(update_tool_setting(
-        &state.db,
-        state.brain.tools(),
-        &name,
-        &req,
-    )?))
+    Ok(Json(update_tool_setting(&s.db, s.brain.tools(), &name, &req)?))
 }
-
-// ── Routines ─────────────────────────────────────────────────────────────────
-
-pub async fn list_routines(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<RoutineDto>>> {
-    let list = state
-        .db
-        .list_routines()?
-        .into_iter()
-        .map(|r| r.to_dto())
-        .collect();
-    Ok(Json(list))
+pub async fn list_routines(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<Vec<RoutineDto>>> {
+    Ok(Json(s.db.list_routines()?.into_iter().map(|r| r.to_dto()).collect()))
 }
-
-pub async fn create_routine(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpsertRoutineRequest>,
-) -> AppResult<Json<RoutineDto>> {
-    let created = state.db.create_routine(&req)?;
-    Ok(Json(created.to_dto()))
+pub async fn create_routine(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpsertRoutineRequest>) -> AppResult<Json<RoutineDto>> {
+    Ok(Json(s.db.create_routine(&req)?.to_dto()))
 }
-
-pub async fn update_routine(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<UpsertRoutineRequest>,
-) -> AppResult<Json<RoutineDto>> {
-    let updated = state.db.update_routine(&id, &req)?;
-    Ok(Json(updated.to_dto()))
+pub async fn update_routine(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<UpsertRoutineRequest>) -> AppResult<Json<RoutineDto>> {
+    Ok(Json(s.db.update_routine(&id, &req)?.to_dto()))
 }
-
 #[derive(Deserialize)]
-pub struct ToggleRoutineRequest {
-    pub enabled: bool,
+pub struct ToggleRoutineRequest { pub enabled: bool }
+pub async fn toggle_routine(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<ToggleRoutineRequest>) -> AppResult<Json<RoutineDto>> {
+    Ok(Json(s.db.toggle_routine(&id, req.enabled)?.to_dto()))
 }
-
-pub async fn toggle_routine(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<ToggleRoutineRequest>,
-) -> AppResult<Json<RoutineDto>> {
-    let updated = state.db.toggle_routine(&id, req.enabled)?;
-    Ok(Json(updated.to_dto()))
-}
-
-pub async fn delete_routine(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<Value>> {
-    state.db.delete_routine(&id)?;
+pub async fn delete_routine(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<Value>> {
+    s.db.delete_routine(&id)?;
     Ok(Json(json!({ "ok": true })))
 }
-
-/// "立即试跑": a manual trial run. It really generates and sends to the target conversation,
-/// but it consumes no plan period — a one-shot routine still fires at its original time, and
-/// `enabled`, `next_run_at`, `last_run_at`, `last_status` and `last_error` stay untouched.
-/// The returned message carries the real delivery result for an external conversation.
-pub async fn run_routine_now(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<ChatMessageDto>> {
-    let routine = state
-        .db
-        .get_routine(&id)?
-        .ok_or_else(|| AppError::NotFound("未找到该定时任务".to_string()))?;
-    let msg = execute_and_deliver_routine(
-        &state.db,
-        &state.brain,
-        &state.channels,
-        &routine,
-        RoutineTrigger::Manual,
-    )
-    .await?;
-    Ok(Json(msg))
+pub async fn run_routine_now(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<ChatMessageDto>> {
+    let routine = s.db.get_routine(&id)?.ok_or_else(|| AppError::NotFound("未找到该定时任务".to_string()))?;
+    Ok(Json(execute_and_deliver_routine(&s.db, &s.brain, &s.channels, &routine, RoutineTrigger::Manual).await?))
 }
-
-// ── Generated Media Serving ──────────────────────────────────────────────────
-
-pub async fn get_media(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(filename): Path<String>,
-) -> AppResult<Response> {
-    if filename.is_empty()
-        || filename.contains("..")
-        || filename.contains('/')
-        || filename.contains('\\')
-    {
+pub async fn get_media(_a: AuthSession, State(s): State<AppState>, Path(filename): Path<String>) -> AppResult<Response> {
+    if filename.is_empty() || filename.contains("..") || filename.contains('/') || filename.contains('\\') {
         return Err(AppError::BadRequest("无效的文件名".to_string()));
     }
-    let path = state.media_dir.join(&filename);
-    let bytes = tokio::fs::read(&path)
-        .await
-        .map_err(|_| AppError::NotFound("未找到该媒体文件".to_string()))?;
+    let path = s.media_dir.join(&filename);
+    let bytes = tokio::fs::read(&path).await.map_err(|_| AppError::NotFound("未找到该媒体文件".to_string()))?;
     let mime = mime_guess::from_path(&path).first_or_octet_stream();
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime.as_ref().to_string()),
-            (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(([
+        (header::CONTENT_TYPE, mime.as_ref().to_string()),
+        (header::CACHE_CONTROL, "private, max-age=86400".to_string()),
+    ], bytes).into_response())
 }
 
 #[cfg(test)]

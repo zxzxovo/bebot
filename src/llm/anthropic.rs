@@ -4,6 +4,7 @@ use async_stream::try_stream;
 use reqwest::Client;
 use serde_json::{Value, json};
 
+use super::post_json_checked;
 use crate::core::llm::{
     LlmRequest, LlmStream, LlmStreamEvent, LlmToolCall, LlmTurnOutput, PendingToolCall, SseFrame,
     SsePump, ToolSpec,
@@ -11,8 +12,6 @@ use crate::core::llm::{
 use crate::db::ProviderRecord;
 use crate::error::{AppError, AppResult};
 use crate::types::{ModelConfigDto, ReasoningEffort};
-
-const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 fn messages_endpoint(base_url: &str) -> String {
     let trimmed = base_url.trim_end_matches('/');
@@ -218,23 +217,7 @@ pub async fn stream_chat(
     }
     let url = messages_endpoint(&provider.base_url);
     let body = build_request_body(&model, model_cfg.as_ref(), &req, true);
-
-    let resp = client
-        .post(&url)
-        .header("x-api-key", provider.api_key.trim())
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .json(&body)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::Upstream(format!(
-            "HTTP {status}: {}",
-            extract_error_msg(&text)
-        )));
-    }
+    let resp = post_json_checked(&client, provider.protocol, &provider.api_key, &url, &body, "").await?;
 
     let mut pump = SsePump::new(resp.bytes_stream());
     let stream = try_stream! {
@@ -403,26 +386,8 @@ pub async fn complete_turn(
     }
     let url = messages_endpoint(&provider.base_url);
     let body = build_request_body(model, model_cfg, req, false);
-
-    let resp = client
-        .post(&url)
-        .header("x-api-key", provider.api_key.trim())
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .json(&body)
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::Upstream(format!(
-            "HTTP {status}: {}",
-            extract_error_msg(&text)
-        )));
-    }
-
-    let val: Value = resp.json().await?;
-    parse_anthropic_message(&val)
+    let resp = post_json_checked(client, provider.protocol, &provider.api_key, &url, &body, "").await?;
+    parse_anthropic_message(&resp.json().await?)
 }
 
 /// Validate a non-streaming Anthropic message: an `error` payload, a missing or truncated
@@ -499,34 +464,8 @@ pub async fn test_connection(client: &Client, provider: &ProviderRecord) -> AppR
         "max_tokens": 8,
         "messages": [{ "role": "user", "content": "ping" }],
     });
-
-    let resp = client
-        .post(&url)
-        .header("x-api-key", provider.api_key.trim())
-        .header("anthropic-version", ANTHROPIC_VERSION)
-        .json(&body)
-        .send()
-        .await?;
-
-    if resp.status().is_success() {
-        return Ok(format!("模型 {model} 连通测试通过"));
-    }
-
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    Err(AppError::Upstream(format!(
-        "HTTP {status}: {}",
-        extract_error_msg(&text)
-    )))
-}
-
-fn extract_error_msg(raw: &str) -> String {
-    if let Ok(val) = serde_json::from_str::<Value>(raw)
-        && let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str())
-    {
-        return msg.to_string();
-    }
-    raw.chars().take(200).collect()
+    post_json_checked(client, provider.protocol, &provider.api_key, &url, &body, "").await?;
+    Ok(format!("模型 {model} 连通测试通过"))
 }
 
 #[cfg(test)]

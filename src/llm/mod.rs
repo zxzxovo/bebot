@@ -32,8 +32,53 @@ fn endpoint(base_url: &str, path: &str) -> String {
     format!("{}{}", base_url.trim_end_matches('/'), path)
 }
 
-/// The message to surface from a failed OpenAI-style response: `error.message`, then a top-level
-/// `message`, then the raw body trimmed to 200 characters.
+/// Apply protocol-specific authentication headers to an outgoing HTTP request.
+pub(crate) fn apply_auth(
+    builder: reqwest::RequestBuilder,
+    protocol: ProviderProtocol,
+    api_key: &str,
+) -> reqwest::RequestBuilder {
+    let key = api_key.trim();
+    if key.is_empty() && protocol != ProviderProtocol::Anthropic {
+        return builder;
+    }
+    match protocol {
+        ProviderProtocol::Anthropic => builder
+            .header("x-api-key", key)
+            .header("anthropic-version", "2023-06-01"),
+        ProviderProtocol::Gemini => builder.header("x-goog-api-key", key),
+        ProviderProtocol::OpenaiCompletions | ProviderProtocol::OpenaiResponses => {
+            builder.bearer_auth(key)
+        }
+    }
+}
+
+/// Send a JSON POST request with provider auth and convert non-2xx responses into `AppError::Upstream`.
+pub(crate) async fn post_json_checked(
+    client: &Client,
+    protocol: ProviderProtocol,
+    api_key: &str,
+    url: &str,
+    body: &serde_json::Value,
+    err_prefix: &str,
+) -> AppResult<reqwest::Response> {
+    let resp = apply_auth(client.post(url), protocol, api_key)
+        .json(body)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err(AppError::Upstream(format!(
+            "{err_prefix}HTTP {status}: {}",
+            extract_error_msg(&text)
+        )));
+    }
+    Ok(resp)
+}
+
+/// The message to surface from a failed OpenAI/Anthropic/Gemini-style response:
+/// `error.message`, then a top-level `message`, then the raw body trimmed to 200 characters.
 fn extract_error_msg(raw: &str) -> String {
     if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw) {
         if let Some(msg) = val.pointer("/error/message").and_then(|v| v.as_str()) {

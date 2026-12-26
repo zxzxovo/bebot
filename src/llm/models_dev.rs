@@ -92,25 +92,9 @@ pub async fn fetch_remote_model_ids(
     api_key: &str,
 ) -> AppResult<Vec<String>> {
     let url = models_endpoint(base_url, protocol);
-    let mut builder = client.get(&url);
-    let key = api_key.trim();
-    if !key.is_empty() {
-        match protocol {
-            ProviderProtocol::Anthropic => {
-                builder = builder
-                    .header("x-api-key", key)
-                    .header("anthropic-version", "2023-06-01");
-            }
-            ProviderProtocol::Gemini => {
-                builder = builder.header("x-goog-api-key", key);
-            }
-            ProviderProtocol::OpenaiCompletions | ProviderProtocol::OpenaiResponses => {
-                builder = builder.bearer_auth(key);
-            }
-        }
-    }
-
-    let resp = builder.send().await?;
+    let resp = super::apply_auth(client.get(&url), protocol, api_key)
+        .send()
+        .await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();

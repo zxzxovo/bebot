@@ -10,154 +10,58 @@ use crate::types::{
     UpsertEpisodeRequest, UpsertGroupLoreRequest, UpsertPersonRequest,
 };
 
-// ── People & Cross-Platform Identities ───────────────────────────────────────
-
-pub async fn list_people(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<PersonDto>>> {
-    Ok(Json(state.db.list_people()?))
-}
-
-pub async fn create_person(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpsertPersonRequest>,
-) -> AppResult<Json<PersonDto>> {
-    if req.name.trim().is_empty() {
-        return Err(AppError::BadRequest("请填写人物称呼".to_string()));
-    }
-    let created = state.db.create_person(
-        &req.name,
-        req.nickname.as_deref(),
-        &req.relationship,
-        &req.summary,
-        &req.traits,
-    )?;
-    Ok(Json(created))
-}
-
-pub async fn update_person(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<UpsertPersonRequest>,
-) -> AppResult<Json<PersonDto>> {
-    if req.name.trim().is_empty() {
-        return Err(AppError::BadRequest("请填写人物称呼".to_string()));
-    }
-    let updated = state.db.update_person(
-        &id,
-        &req.name,
-        req.nickname.as_deref(),
-        &req.relationship,
-        &req.summary,
-        &req.traits,
-    )?;
-    Ok(Json(updated))
-}
-
-pub async fn delete_person(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    state.db.delete_person(&id)?;
+fn ok_true() -> AppResult<Json<serde_json::Value>> {
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-pub async fn link_identity(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(person_id): Path<String>,
-    Json(req): Json<LinkIdentityRequest>,
-) -> AppResult<Json<PersonDto>> {
-    let person = state
-        .db
-        .get_person(&person_id)?
-        .ok_or_else(|| AppError::NotFound("未找到该人物档案".to_string()))?;
-    let display = req
-        .display_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&person.name);
-    let updated = state
-        .db
-        .link_person_identity(&person_id, req.channel, &req.handle, display)?;
-    Ok(Json(updated))
+fn require_person_name(req: &UpsertPersonRequest) -> AppResult<()> {
+    if req.name.trim().is_empty() {
+        return Err(AppError::BadRequest("请填写人物称呼".to_string()));
+    }
+    Ok(())
 }
 
-pub async fn list_person_memories(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(person_id): Path<String>,
-) -> AppResult<Json<Vec<PersonMemoryDto>>> {
-    if state.db.get_person(&person_id)?.is_none() {
+pub async fn list_people(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<Vec<PersonDto>>> {
+    Ok(Json(s.db.list_people()?))
+}
+pub async fn create_person(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpsertPersonRequest>) -> AppResult<Json<PersonDto>> {
+    require_person_name(&req)?;
+    Ok(Json(s.db.create_person(&req.name, req.nickname.as_deref(), &req.relationship, &req.summary, &req.traits)?))
+}
+pub async fn update_person(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<UpsertPersonRequest>) -> AppResult<Json<PersonDto>> {
+    require_person_name(&req)?;
+    Ok(Json(s.db.update_person(&id, &req.name, req.nickname.as_deref(), &req.relationship, &req.summary, &req.traits)?))
+}
+pub async fn delete_person(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<serde_json::Value>> {
+    s.db.delete_person(&id)?;
+    ok_true()
+}
+pub async fn link_identity(_a: AuthSession, State(s): State<AppState>, Path(person_id): Path<String>, Json(req): Json<LinkIdentityRequest>) -> AppResult<Json<PersonDto>> {
+    let person = s.db.get_person(&person_id)?.ok_or_else(|| AppError::NotFound("未找到该人物档案".to_string()))?;
+    let display = req.display_name.as_deref().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(&person.name);
+    Ok(Json(s.db.link_person_identity(&person_id, req.channel, &req.handle, display)?))
+}
+pub async fn list_person_memories(_a: AuthSession, State(s): State<AppState>, Path(person_id): Path<String>) -> AppResult<Json<Vec<PersonMemoryDto>>> {
+    if s.db.get_person(&person_id)?.is_none() {
         return Err(AppError::NotFound("未找到该人物档案".to_string()));
     }
-    Ok(Json(state.db.list_person_memories(&person_id)?))
+    Ok(Json(s.db.list_person_memories(&person_id)?))
 }
-
-pub async fn create_person_memory(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(person_id): Path<String>,
-    Json(req): Json<CreatePersonMemoryRequest>,
-) -> AppResult<Json<PersonMemoryDto>> {
-    let created = state.db.append_person_memory(
-        &person_id,
-        &req.event_date,
-        &req.event_text,
-        req.source_label.as_deref(),
-        req.conversation_id.as_deref(),
-    )?;
-    Ok(Json(created))
+pub async fn create_person_memory(_a: AuthSession, State(s): State<AppState>, Path(person_id): Path<String>, Json(req): Json<CreatePersonMemoryRequest>) -> AppResult<Json<PersonMemoryDto>> {
+    Ok(Json(s.db.append_person_memory(&person_id, &req.event_date, &req.event_text, req.source_label.as_deref(), req.conversation_id.as_deref())?))
 }
-
-pub async fn update_person_memory(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path((person_id, memory_id)): Path<(String, String)>,
-    Json(req): Json<UpdatePersonMemoryRequest>,
-) -> AppResult<Json<PersonMemoryDto>> {
-    let updated = state.db.update_person_memory(
-        &person_id,
-        &memory_id,
-        &req.event_date,
-        &req.event_text,
-    )?;
-    Ok(Json(updated))
+pub async fn update_person_memory(_a: AuthSession, State(s): State<AppState>, Path((person_id, memory_id)): Path<(String, String)>, Json(req): Json<UpdatePersonMemoryRequest>) -> AppResult<Json<PersonMemoryDto>> {
+    Ok(Json(s.db.update_person_memory(&person_id, &memory_id, &req.event_date, &req.event_text)?))
 }
-
-pub async fn delete_person_memory(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path((person_id, memory_id)): Path<(String, String)>,
-) -> AppResult<Json<serde_json::Value>> {
-    state.db.delete_person_memory(&person_id, &memory_id)?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+pub async fn delete_person_memory(_a: AuthSession, State(s): State<AppState>, Path((person_id, memory_id)): Path<(String, String)>) -> AppResult<Json<serde_json::Value>> {
+    s.db.delete_person_memory(&person_id, &memory_id)?;
+    ok_true()
 }
-
-pub async fn merge_people(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(target_id): Path<String>,
-    Json(req): Json<MergePeopleRequest>,
-) -> AppResult<Json<PersonDto>> {
-    let merged = state
-        .db
-        .merge_people(&target_id, req.source_person_id.trim())?;
-    Ok(Json(merged))
+pub async fn merge_people(_a: AuthSession, State(s): State<AppState>, Path(target_id): Path<String>, Json(req): Json<MergePeopleRequest>) -> AppResult<Json<PersonDto>> {
+    Ok(Json(s.db.merge_people(&target_id, req.source_person_id.trim())?))
 }
-
-pub async fn unlink_identity(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path((person_id, identity_id)): Path<(String, String)>,
-) -> AppResult<Json<PersonDto>> {
-    let updated = state.db.unlink_person_identity(&person_id, &identity_id)?;
-    Ok(Json(updated))
+pub async fn unlink_identity(_a: AuthSession, State(s): State<AppState>, Path((person_id, identity_id)): Path<(String, String)>) -> AppResult<Json<PersonDto>> {
+    Ok(Json(s.db.unlink_person_identity(&person_id, &identity_id)?))
 }
 
 fn validate_memory_conversation(
@@ -167,196 +71,75 @@ fn validate_memory_conversation(
     require_group: bool,
     existing_source: Option<&str>,
 ) -> AppResult<()> {
-    let Some(id) = conversation_id.map(str::trim).filter(|id| !id.is_empty()) else {
-        return Ok(());
-    };
+    let Some(id) = conversation_id.map(str::trim).filter(|id| !id.is_empty()) else { return Ok(()); };
     let Some(conversation) = db.get_conversation(id)? else {
-        if existing_source == Some(id) {
-            return Ok(());
-        }
-        return Err(AppError::BadRequest("来源会话不存在".to_string()));
+        return if existing_source == Some(id) { Ok(()) } else { Err(AppError::BadRequest("来源会话不存在".to_string())) };
     };
     if conversation.channel != channel || (require_group && !conversation.is_group) {
-        return Err(AppError::BadRequest(
-            "来源会话与渠道或记忆类型不匹配".to_string(),
-        ));
+        return Err(AppError::BadRequest("来源会话与渠道或记忆类型不匹配".to_string()));
     }
     Ok(())
 }
 
-pub async fn list_lore(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<GroupLoreDto>>> {
-    Ok(Json(state.db.list_lore()?))
-}
-
-pub async fn create_lore(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpsertGroupLoreRequest>,
-) -> AppResult<Json<GroupLoreDto>> {
+fn validate_lore<'a>(req: &'a UpsertGroupLoreRequest) -> AppResult<&'a str> {
     if req.phrase.trim().is_empty() || req.meaning.trim().is_empty() {
         return Err(AppError::BadRequest("请填写梗词与含义说明".to_string()));
     }
-    let group_name = if req.group_name.trim().is_empty() {
-        "未分组群聊"
-    } else {
-        req.group_name.trim()
-    };
-    validate_memory_conversation(
-        &state.db,
-        req.conversation_id.as_deref(),
-        req.channel,
-        true,
-        None,
-    )?;
-    let created = state.db.create_lore(
-        group_name,
-        req.channel,
-        &req.phrase,
-        &req.meaning,
-        req.origin.as_deref(),
-        req.conversation_id.as_deref(),
-    )?;
-    Ok(Json(created))
+    Ok(if req.group_name.trim().is_empty() { "未分组群聊" } else { req.group_name.trim() })
 }
 
-pub async fn update_lore(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<UpsertGroupLoreRequest>,
-) -> AppResult<Json<GroupLoreDto>> {
-    if req.phrase.trim().is_empty() || req.meaning.trim().is_empty() {
-        return Err(AppError::BadRequest("请填写梗词与含义说明".to_string()));
+pub async fn list_lore(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<Vec<GroupLoreDto>>> {
+    Ok(Json(s.db.list_lore()?))
+}
+pub async fn create_lore(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpsertGroupLoreRequest>) -> AppResult<Json<GroupLoreDto>> {
+    let group_name = validate_lore(&req)?;
+    validate_memory_conversation(&s.db, req.conversation_id.as_deref(), req.channel, true, None)?;
+    Ok(Json(s.db.create_lore(group_name, req.channel, &req.phrase, &req.meaning, req.origin.as_deref(), req.conversation_id.as_deref())?))
+}
+pub async fn update_lore(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<UpsertGroupLoreRequest>) -> AppResult<Json<GroupLoreDto>> {
+    let group_name = validate_lore(&req)?;
+    let existing = s.db.get_lore(&id)?.and_then(|item| item.conversation_id);
+    validate_memory_conversation(&s.db, req.conversation_id.as_deref(), req.channel, true, existing.as_deref())?;
+    Ok(Json(s.db.update_lore(&id, group_name, req.channel, &req.phrase, &req.meaning, req.origin.as_deref(), req.conversation_id.as_deref())?))
+}
+pub async fn delete_lore(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<serde_json::Value>> {
+    s.db.delete_lore(&id)?;
+    ok_true()
+}
+
+fn episode_source(db: &crate::db::Db, req: &UpsertEpisodeRequest, existing: Option<&str>) -> AppResult<(Option<String>, crate::types::ChannelKind)> {
+    if req.title.trim().is_empty() {
+        return Err(AppError::BadRequest("请填写话题标题".to_string()));
     }
-    let group_name = if req.group_name.trim().is_empty() {
-        "未分组群聊"
-    } else {
-        req.group_name.trim()
-    };
-    let existing_source = state
-        .db
-        .get_lore(&id)?
-        .and_then(|item| item.conversation_id);
-    validate_memory_conversation(
-        &state.db,
-        req.conversation_id.as_deref(),
-        req.channel,
-        true,
-        existing_source.as_deref(),
-    )?;
-    let updated = state.db.update_lore(
-        &id,
-        group_name,
-        req.channel,
-        &req.phrase,
-        &req.meaning,
-        req.origin.as_deref(),
-        req.conversation_id.as_deref(),
-    )?;
-    Ok(Json(updated))
-}
-
-pub async fn delete_lore(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    state.db.delete_lore(&id)?;
-    Ok(Json(serde_json::json!({ "ok": true })))
-}
-
-// ── Topic Episodes ───────────────────────────────────────────────────────────
-
-fn episode_source(
-    db: &crate::db::Db,
-    req: &UpsertEpisodeRequest,
-    existing_source: Option<&str>,
-) -> AppResult<(Option<String>, crate::types::ChannelKind)> {
-    let conversation_id = req.conversation_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
-    if let Some(person_id) = req.person_id.as_deref() {
-        if conversation_id.is_some() {
+    let cid = req.conversation_id.as_deref().map(str::trim).filter(|id| !id.is_empty());
+    if let Some(pid) = req.person_id.as_deref() {
+        if cid.is_some() {
             return Err(AppError::BadRequest("不能同时选择来源会话和人物".into()));
         }
-        let (id, channel) = db.unique_private_conversation_for_person(person_id.trim())?;
-        return Ok((Some(id), channel));
+        let (id, ch) = db.unique_private_conversation_for_person(pid.trim())?;
+        return Ok((Some(id), ch));
     }
-    validate_memory_conversation(db, conversation_id, req.channel, false, existing_source)?;
-    Ok((conversation_id.map(str::to_owned), req.channel))
+    validate_memory_conversation(db, cid, req.channel, false, existing)?;
+    Ok((cid.map(str::to_owned), req.channel))
 }
 
-pub async fn list_episodes(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<EpisodeDto>>> {
-    Ok(Json(state.db.list_episodes()?))
+pub async fn list_episodes(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<Vec<EpisodeDto>>> {
+    Ok(Json(s.db.list_episodes()?))
 }
-
-pub async fn create_episode(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpsertEpisodeRequest>,
-) -> AppResult<Json<EpisodeDto>> {
-    if req.title.trim().is_empty() {
-        return Err(AppError::BadRequest("请填写话题标题".to_string()));
-    }
-    let scope = if req.scope_label.trim().is_empty() {
-        "私聊"
-    } else {
-        req.scope_label.trim()
-    };
-    let (source, channel) = episode_source(&state.db, &req, None)?;
-    let created = state.db.create_episode(
-        &req.title,
-        scope,
-        channel,
-        req.status.unwrap_or(EpisodeStatus::Open),
-        &req.summary,
-        source.as_deref(),
-    )?;
-    Ok(Json(created))
+pub async fn create_episode(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpsertEpisodeRequest>) -> AppResult<Json<EpisodeDto>> {
+    let (source, ch) = episode_source(&s.db, &req, None)?;
+    let scope = if req.scope_label.trim().is_empty() { "私聊" } else { req.scope_label.trim() };
+    Ok(Json(s.db.create_episode(&req.title, scope, ch, req.status.unwrap_or(EpisodeStatus::Open), &req.summary, source.as_deref())?))
 }
-
-pub async fn update_episode(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<UpsertEpisodeRequest>,
-) -> AppResult<Json<EpisodeDto>> {
-    if req.title.trim().is_empty() {
-        return Err(AppError::BadRequest("请填写话题标题".to_string()));
-    }
-    let scope = if req.scope_label.trim().is_empty() {
-        "私聊"
-    } else {
-        req.scope_label.trim()
-    };
-    let existing_source = state
-        .db
-        .get_episode(&id)?
-        .and_then(|item| item.conversation_id);
-    let (source, channel) = episode_source(&state.db, &req, existing_source.as_deref())?;
-    let updated = state.db.update_episode(
-        &id,
-        &req.title,
-        scope,
-        channel,
-        req.status,
-        &req.summary,
-        source.as_deref(),
-    )?;
-    Ok(Json(updated))
+pub async fn update_episode(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<UpsertEpisodeRequest>) -> AppResult<Json<EpisodeDto>> {
+    let existing = s.db.get_episode(&id)?.and_then(|item| item.conversation_id);
+    let (source, ch) = episode_source(&s.db, &req, existing.as_deref())?;
+    let scope = if req.scope_label.trim().is_empty() { "私聊" } else { req.scope_label.trim() };
+    Ok(Json(s.db.update_episode(&id, &req.title, scope, ch, req.status, &req.summary, source.as_deref())?))
 }
-
-pub async fn delete_episode(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    state.db.delete_episode(&id)?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+pub async fn delete_episode(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<serde_json::Value>> {
+    s.db.delete_episode(&id)?;
+    ok_true()
 }
 
 #[cfg(test)]

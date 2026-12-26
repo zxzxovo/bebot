@@ -15,248 +15,78 @@ use crate::types::{
     UpdateChannelRequest, UpdateModelRoleRequest, UpsertProviderRequest,
 };
 
-pub async fn list_providers(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<ProviderDto>>> {
-    let list = state
-        .db
-        .list_providers()?
-        .into_iter()
-        .map(|p| p.to_dto())
-        .collect();
-    Ok(Json(list))
+pub async fn list_providers(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<Vec<ProviderDto>>> {
+    Ok(Json(s.db.list_providers()?.into_iter().map(|p| p.to_dto()).collect()))
 }
-
-pub async fn create_provider(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpsertProviderRequest>,
-) -> AppResult<Json<ProviderDto>> {
-    validate_provider_req(&req, true)?;
+pub async fn create_provider(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpsertProviderRequest>) -> AppResult<Json<ProviderDto>> {
+    validate_provider_req(&req)?;
     let api_key = req.api_key.as_deref().unwrap_or_default().trim();
-    let created = state.db.create_provider(
-        req.name.trim(),
-        req.protocol,
-        req.base_url.trim(),
-        api_key,
-        &req.model_configs,
-    )?;
-    Ok(Json(created.to_dto()))
+    Ok(Json(s.db.create_provider(req.name.trim(), req.protocol, req.base_url.trim(), api_key, &req.model_configs)?.to_dto()))
 }
-
-pub async fn update_provider(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<UpsertProviderRequest>,
-) -> AppResult<Json<ProviderDto>> {
-    validate_provider_req(&req, false)?;
-    let updated = state.db.update_provider(
-        &id,
-        req.name.trim(),
-        req.protocol,
-        req.base_url.trim(),
-        req.api_key.as_deref(),
-        &req.model_configs,
-    )?;
-    Ok(Json(updated.to_dto()))
+pub async fn update_provider(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<UpsertProviderRequest>) -> AppResult<Json<ProviderDto>> {
+    validate_provider_req(&req)?;
+    Ok(Json(s.db.update_provider(&id, req.name.trim(), req.protocol, req.base_url.trim(), req.api_key.as_deref(), &req.model_configs)?.to_dto()))
 }
-
-pub async fn fetch_provider_models(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<FetchProviderModelsRequest>,
-) -> AppResult<Json<FetchProviderModelsResponse>> {
+pub async fn fetch_provider_models(_a: AuthSession, State(s): State<AppState>, Json(req): Json<FetchProviderModelsRequest>) -> AppResult<Json<FetchProviderModelsResponse>> {
     let base_url = req.base_url.trim();
     if base_url.is_empty() {
         return Err(AppError::BadRequest("请先填写 Base URL".to_string()));
     }
-
-    let api_key = match req
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let api_key = match req.api_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         Some(k) => k.to_string(),
-        None => {
-            if let Some(pid) = req.provider_id.as_deref().filter(|s| !s.is_empty()) {
-                state
-                    .db
-                    .get_provider(pid)?
-                    .map(|p| p.api_key)
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            }
-        }
+        None => req.provider_id.as_deref().filter(|id| !id.is_empty())
+            .and_then(|pid| s.db.get_provider(pid).ok().flatten())
+            .map(|p| p.api_key)
+            .unwrap_or_default(),
     };
-
-    let res = models_dev::fetch_and_match_models(
-        &state.http_client,
-        &state.db,
-        req.protocol,
-        base_url,
-        &api_key,
-    )
-    .await?;
-    Ok(Json(res))
+    Ok(Json(models_dev::fetch_and_match_models(&s.http_client, &s.db, req.protocol, base_url, &api_key).await?))
 }
-
-pub async fn match_model_metadata(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<MatchModelRequest>,
-) -> AppResult<Json<ModelConfigDto>> {
-    let dto = models_dev::match_single_model(&state.http_client, &state.db, &req.model_id).await;
-    Ok(Json(dto))
+pub async fn match_model_metadata(_a: AuthSession, State(s): State<AppState>, Json(req): Json<MatchModelRequest>) -> AppResult<Json<ModelConfigDto>> {
+    Ok(Json(models_dev::match_single_model(&s.http_client, &s.db, &req.model_id).await))
 }
-
-pub async fn refresh_models_dev_preset(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<serde_json::Value>> {
-    let count = models_dev::refresh_local_preset(&state.http_client, &state.db).await?;
-    Ok(Json(serde_json::json!({
-        "ok": true,
-        "count": count,
-        "message": format!("已更新本地 models.dev 预设，共收录 {count} 条模型规格")
-    })))
+pub async fn refresh_models_dev_preset(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<serde_json::Value>> {
+    let count = models_dev::refresh_local_preset(&s.http_client, &s.db).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "count": count, "message": format!("已更新本地 models.dev 预设，共收录 {count} 条模型规格") })))
 }
-
-pub async fn delete_provider(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    state.db.delete_provider(&id)?;
+pub async fn delete_provider(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<serde_json::Value>> {
+    s.db.delete_provider(&id)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
-
-pub async fn test_provider(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<ProviderTestResponse>> {
-    let provider = state
-        .db
-        .get_provider(&id)?
-        .ok_or_else(|| AppError::NotFound("未找到该模型提供商".to_string()))?;
-
-    match state.brain.llm().test_provider(&provider).await {
-        Ok(msg) => {
-            state.db.set_provider_status(&id, "connected")?;
-            Ok(Json(ProviderTestResponse {
-                ok: true,
-                message: msg,
-            }))
-        }
-        Err(err) => {
-            state.db.set_provider_status(&id, "unverified")?;
-            Ok(Json(ProviderTestResponse {
-                ok: false,
-                message: err.to_string(),
-            }))
-        }
+pub async fn test_provider(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<ProviderTestResponse>> {
+    let provider = s.db.get_provider(&id)?.ok_or_else(|| AppError::NotFound("未找到该模型提供商".to_string()))?;
+    match s.brain.llm().test_provider(&provider).await {
+        Ok(message) => { s.db.set_provider_status(&id, "connected")?; Ok(Json(ProviderTestResponse { ok: true, message })) }
+        Err(err) => { s.db.set_provider_status(&id, "unverified")?; Ok(Json(ProviderTestResponse { ok: false, message: err.to_string() })) }
     }
 }
-
-pub async fn list_model_roles(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<ModelRoleDto>>> {
-    Ok(Json(state.db.list_model_roles()?))
+pub async fn list_model_roles(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<Vec<ModelRoleDto>>> {
+    Ok(Json(s.db.list_model_roles()?))
 }
-
-pub async fn update_model_role(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<UpdateModelRoleRequest>,
-) -> AppResult<Json<Vec<ModelRoleDto>>> {
-    let updated = state.db.update_model_role_with_policy(
-        req.role,
-        req.provider_id.as_deref(),
-        req.model.as_deref(),
-        req.policy.as_ref(),
-    )?;
-    Ok(Json(updated))
+pub async fn update_model_role(_a: AuthSession, State(s): State<AppState>, Json(req): Json<UpdateModelRoleRequest>) -> AppResult<Json<Vec<ModelRoleDto>>> {
+    Ok(Json(s.db.update_model_role_with_policy(req.role, req.provider_id.as_deref(), req.model.as_deref(), req.policy.as_ref())?))
 }
-
-pub async fn list_channels(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-) -> AppResult<Json<Vec<ChannelDto>>> {
-    let list = state
-        .db
-        .list_channels()?
-        .into_iter()
-        .map(|c| c.to_dto())
-        .collect();
-    Ok(Json(list))
+pub async fn list_channels(_a: AuthSession, State(s): State<AppState>) -> AppResult<Json<Vec<ChannelDto>>> {
+    Ok(Json(s.db.list_channels()?.into_iter().map(|c| c.to_dto()).collect()))
 }
-
-pub async fn create_channel(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Json(req): Json<CreateChannelRequest>,
-) -> AppResult<Json<ChannelDto>> {
-    let created = state.channels.create_channel(&req).await?;
-    Ok(Json(created.to_dto()))
+pub async fn create_channel(_a: AuthSession, State(s): State<AppState>, Json(req): Json<CreateChannelRequest>) -> AppResult<Json<ChannelDto>> {
+    Ok(Json(s.channels.create_channel(&req).await?.to_dto()))
 }
-
-pub async fn update_channel(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-    Json(req): Json<UpdateChannelRequest>,
-) -> AppResult<Json<ChannelDto>> {
-    let updated = state.channels.update_channel(&id, &req).await?;
-    Ok(Json(updated.to_dto()))
+pub async fn update_channel(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>, Json(req): Json<UpdateChannelRequest>) -> AppResult<Json<ChannelDto>> {
+    Ok(Json(s.channels.update_channel(&id, &req).await?.to_dto()))
 }
-
-pub async fn delete_channel(
-    _auth: AuthSession,
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> AppResult<Json<serde_json::Value>> {
-    state.channels.delete_channel(&id).await?;
+pub async fn delete_channel(_a: AuthSession, State(s): State<AppState>, Path(id): Path<String>) -> AppResult<Json<serde_json::Value>> {
+    s.channels.delete_channel(&id).await?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
-
 #[derive(Deserialize)]
-pub struct ReverseWsQuery {
-    pub access_token: Option<String>,
+pub struct ReverseWsQuery { pub access_token: Option<String> }
+pub async fn qq_reverse_ws(ws: WebSocketUpgrade, State(s): State<AppState>, headers: HeaderMap, Query(q): Query<ReverseWsQuery>) -> Response {
+    handle_qq_reverse_ws_upgrade(ws, s, None, headers, q).await
 }
-
-/// Reverse OneBot 11 WebSocket endpoint for NapCat (`GET /api/channels/qq/ws`).
-pub async fn qq_reverse_ws(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<ReverseWsQuery>,
-) -> Response {
-    handle_qq_reverse_ws_upgrade(ws, state, None, headers, query).await
+pub async fn qq_reverse_ws_for_account(ws: WebSocketUpgrade, State(s): State<AppState>, Path(id): Path<String>, headers: HeaderMap, Query(q): Query<ReverseWsQuery>) -> Response {
+    handle_qq_reverse_ws_upgrade(ws, s, Some(id), headers, q).await
 }
-
-/// Account-scoped Reverse OneBot 11 WebSocket endpoint (`GET /api/channels/qq/ws/{account_id}`).
-pub async fn qq_reverse_ws_for_account(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-    Path(account_id): Path<String>,
-    headers: HeaderMap,
-    Query(query): Query<ReverseWsQuery>,
-) -> Response {
-    handle_qq_reverse_ws_upgrade(ws, state, Some(account_id), headers, query).await
-}
-
-async fn handle_qq_reverse_ws_upgrade(
-    ws: WebSocketUpgrade,
-    state: AppState,
-    account_id: Option<String>,
-    headers: HeaderMap,
-    query: ReverseWsQuery,
-) -> Response {
+async fn handle_qq_reverse_ws_upgrade(ws: WebSocketUpgrade, state: AppState, account_id: Option<String>, headers: HeaderMap, query: ReverseWsQuery) -> Response {
     let mut authorization = headers.get_all(axum::http::header::AUTHORIZATION).iter();
     let provided = match authorization.next() {
         None => query.access_token.as_deref(),
@@ -266,40 +96,20 @@ async fn handle_qq_reverse_ws_upgrade(
         },
         Some(_) => return qq_reverse_ws_unauthorized(),
     };
-    let Some((resolved_id, hub, connection)) = state
-        .channels
-        .authorize_qq_reverse_connection(account_id.as_deref(), provided)
-        .await
-    else {
+    let Some((resolved_id, hub, connection)) = state.channels.authorize_qq_reverse_connection(account_id.as_deref(), provided).await else {
         return qq_reverse_ws_unauthorized();
     };
-    let db = state.db.clone();
-    let brain = state.brain.clone();
-    ws.on_upgrade(move |socket| {
-        qq::handle_reverse_ws(resolved_id, socket, hub, db, brain, connection)
-    })
+    let (db, brain) = (state.db.clone(), state.brain.clone());
+    ws.on_upgrade(move |socket| qq::handle_reverse_ws(resolved_id, socket, hub, db, brain, connection))
 }
-
 fn qq_reverse_ws_unauthorized() -> Response {
-    (
-        StatusCode::UNAUTHORIZED,
-        "QQ 渠道账号未启用、Access Token 校验失败或匹配了多个账号",
-    )
-        .into_response()
+    (StatusCode::UNAUTHORIZED, "QQ 渠道账号未启用、Access Token 校验失败或匹配了多个账号").into_response()
 }
-
-fn validate_provider_req(req: &UpsertProviderRequest, _is_create: bool) -> AppResult<()> {
-    if req.name.trim().is_empty() {
-        return Err(AppError::BadRequest("请填写提供商名称".to_string()));
-    }
-    if req.base_url.trim().is_empty() {
-        return Err(AppError::BadRequest("请填写 Base URL".to_string()));
-    }
-    if req.model_configs.is_empty() {
-        return Err(AppError::BadRequest("请至少配置一个可用模型".to_string()));
-    }
-    crate::db::validate_model_configs(&req.model_configs)?;
-    Ok(())
+fn validate_provider_req(req: &UpsertProviderRequest) -> AppResult<()> {
+    if req.name.trim().is_empty() { return Err(AppError::BadRequest("请填写提供商名称".to_string())); }
+    if req.base_url.trim().is_empty() { return Err(AppError::BadRequest("请填写 Base URL".to_string())); }
+    if req.model_configs.is_empty() { return Err(AppError::BadRequest("请至少配置一个可用模型".to_string())); }
+    crate::db::validate_model_configs(&req.model_configs)
 }
 
 #[cfg(test)]

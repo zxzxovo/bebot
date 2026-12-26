@@ -6,6 +6,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use super::{apply_auth, post_json_checked};
 use crate::core::llm::{
     GeneratedImage, LlmRequest, LlmStream, LlmStreamEvent, LlmToolCall, LlmTurnOutput, SseFrame,
     SsePump, ToolSpec,
@@ -411,21 +412,7 @@ pub async fn stream_chat(
 
     let url = generate_endpoint(&provider.base_url, &model, true);
     let body = build_request_body(&req, model_cfg.as_ref());
-
-    let mut builder = client.post(&url).json(&body);
-    if !provider.api_key.trim().is_empty() {
-        builder = builder.header("x-goog-api-key", provider.api_key.trim());
-    }
-
-    let resp = builder.send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::Upstream(format!(
-            "Gemini API 返回 HTTP {status}: {}",
-            text.chars().take(240).collect::<String>()
-        )));
-    }
+    let resp = post_json_checked(&client, provider.protocol, &provider.api_key, &url, &body, "Gemini API 返回 ").await?;
 
     let mut pump = SsePump::new(resp.bytes_stream());
     let stream = try_stream! {
@@ -463,24 +450,8 @@ pub async fn complete_turn(
 ) -> AppResult<LlmTurnOutput> {
     let url = generate_endpoint(&provider.base_url, model, false);
     let body = build_request_body(req, model_cfg);
-
-    let mut builder = client.post(&url).json(&body);
-    if !provider.api_key.trim().is_empty() {
-        builder = builder.header("x-goog-api-key", provider.api_key.trim());
-    }
-
-    let resp = builder.send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::Upstream(format!(
-            "Gemini API 返回 HTTP {status}: {}",
-            text.chars().take(240).collect::<String>()
-        )));
-    }
-
-    let val: Value = resp.json().await?;
-    parse_gemini_response(&val)
+    let resp = post_json_checked(client, provider.protocol, &provider.api_key, &url, &body, "Gemini API 返回 ").await?;
+    parse_gemini_response(&resp.json().await?)
 }
 
 /// Validate a non-streaming Gemini payload: an `error` object, `promptFeedback.blockReason`,
@@ -556,21 +527,8 @@ pub async fn generate_image(
         }
     });
 
-    let mut builder = client.post(&url).json(&body);
-    if !provider.api_key.trim().is_empty() {
-        builder = builder.header("x-goog-api-key", provider.api_key.trim());
-    }
-    let resp = builder.send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::Upstream(format!(
-            "Gemini 生图接口返回 HTTP {status}: {}",
-            text.chars().take(240).collect::<String>()
-        )));
-    }
-    let val: Value = resp.json().await?;
-    parse_gemini_inline_image_response(&val)
+    let resp = post_json_checked(client, provider.protocol, &provider.api_key, &url, &body, "Gemini 生图接口返回 ").await?;
+    parse_gemini_inline_image_response(&resp.json().await?)
 }
 
 fn parse_imagen_response(val: &Value) -> AppResult<GeneratedImage> {
@@ -636,11 +594,7 @@ fn parse_gemini_inline_image_response(val: &Value) -> AppResult<GeneratedImage> 
 
 pub async fn test_connection(client: &Client, provider: &ProviderRecord) -> AppResult<String> {
     let url = format!("{}/models", normalized_base(&provider.base_url));
-    let mut builder = client.get(&url);
-    if !provider.api_key.trim().is_empty() {
-        builder = builder.header("x-goog-api-key", provider.api_key.trim());
-    }
-    let resp = builder.send().await?;
+    let resp = apply_auth(client.get(&url), provider.protocol, &provider.api_key).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
         let text = resp.text().await.unwrap_or_default();
@@ -650,11 +604,7 @@ pub async fn test_connection(client: &Client, provider: &ProviderRecord) -> AppR
         )));
     }
     let val: Value = resp.json().await?;
-    let count = val
-        .get("models")
-        .and_then(|v| v.as_array())
-        .map(|a| a.len())
-        .unwrap_or(0);
+    let count = val.get("models").and_then(|v| v.as_array()).map_or(0, Vec::len);
     Ok(format!("Gemini 接口连通正常，检测到 {count} 个可用模型"))
 }
 

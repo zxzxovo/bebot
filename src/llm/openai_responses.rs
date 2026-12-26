@@ -2,7 +2,7 @@ use async_stream::try_stream;
 use reqwest::Client;
 use serde_json::{Value, json};
 
-use super::{endpoint, extract_error_msg};
+use super::{apply_auth, endpoint, extract_error_msg, post_json_checked};
 use crate::core::llm::{
     LlmRequest, LlmStream, LlmStreamEvent, LlmToolCall, LlmTurnOutput, PendingToolCall, SseFrame,
     SsePump, ToolSpec,
@@ -145,21 +145,7 @@ pub async fn stream_chat(
 ) -> AppResult<LlmStream> {
     let url = endpoint(&provider.base_url, "/responses");
     let body = build_request_body(&model, model_cfg.as_ref(), &req, true);
-
-    let mut builder = client.post(&url).json(&body);
-    if !provider.api_key.trim().is_empty() {
-        builder = builder.bearer_auth(provider.api_key.trim());
-    }
-
-    let resp = builder.send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::Upstream(format!(
-            "HTTP {status}: {}",
-            extract_error_msg(&text)
-        )));
-    }
+    let resp = post_json_checked(&client, provider.protocol, &provider.api_key, &url, &body, "").await?;
 
     let mut pump = SsePump::new(resp.bytes_stream());
     let stream = try_stream! {
@@ -416,22 +402,7 @@ pub async fn complete_turn(
 ) -> AppResult<LlmTurnOutput> {
     let url = endpoint(&provider.base_url, "/responses");
     let body = build_request_body(model, model_cfg, req, false);
-
-    let mut builder = client.post(&url).json(&body);
-    if !provider.api_key.trim().is_empty() {
-        builder = builder.bearer_auth(provider.api_key.trim());
-    }
-
-    let resp = builder.send().await?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        return Err(AppError::Upstream(format!(
-            "HTTP {status}: {}",
-            extract_error_msg(&text)
-        )));
-    }
-
+    let resp = post_json_checked(client, provider.protocol, &provider.api_key, &url, &body, "").await?;
     let val: Value = resp.json().await?;
     parse_responses_completion(&val)
 }
@@ -543,16 +514,10 @@ pub fn parse_responses_output(val: &Value) -> AppResult<LlmTurnOutput> {
 
 pub async fn test_connection(client: &Client, provider: &ProviderRecord) -> AppResult<String> {
     let models_url = endpoint(&provider.base_url, "/models");
-    let mut builder = client.get(&models_url);
-    if !provider.api_key.trim().is_empty() {
-        builder = builder.bearer_auth(provider.api_key.trim());
-    }
-
-    let resp = builder.send().await?;
+    let resp = apply_auth(client.get(&models_url), provider.protocol, &provider.api_key).send().await?;
     if resp.status().is_success() {
         return Ok("接口连通正常（/models）".to_string());
     }
-
     if let Some(first_model) = provider.models.first() {
         let probe_url = endpoint(&provider.base_url, "/responses");
         let body = json!({
@@ -561,28 +526,12 @@ pub async fn test_connection(client: &Client, provider: &ProviderRecord) -> AppR
             "max_output_tokens": 16,
             "stream": false,
         });
-        let mut probe = client.post(&probe_url).json(&body);
-        if !provider.api_key.trim().is_empty() {
-            probe = probe.bearer_auth(provider.api_key.trim());
-        }
-        let probe_resp = probe.send().await?;
-        if probe_resp.status().is_success() {
-            return Ok(format!("模型 {first_model} Responses 接口测试通过"));
-        }
-        let status = probe_resp.status();
-        let text = probe_resp.text().await.unwrap_or_default();
-        return Err(AppError::Upstream(format!(
-            "HTTP {status}: {}",
-            extract_error_msg(&text)
-        )));
+        post_json_checked(client, provider.protocol, &provider.api_key, &probe_url, &body, "").await?;
+        return Ok(format!("模型 {first_model} Responses 接口测试通过"));
     }
-
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
-    Err(AppError::Upstream(format!(
-        "HTTP {status}: {}",
-        extract_error_msg(&text)
-    )))
+    Err(AppError::Upstream(format!("HTTP {status}: {}", extract_error_msg(&text))))
 }
 
 #[cfg(test)]
