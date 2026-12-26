@@ -3886,6 +3886,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    #[ignore = "benchmark harness: cargo test bench_hot_path_suite -- --ignored --nocapture --test-threads=1"]
+    fn bench_hot_path_suite() {
+        let dir = std::env::temp_dir().join(format!(
+            "bebot-bench-hot-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("bench.db")).unwrap();
+        let d = crate::db::bench_data::seed(&db);
+        let big_conv = db.get_conversation(&d.big_conversation_id).unwrap().unwrap();
+        let web_conv = db.get_conversation(&d.web_conversation_id).unwrap().unwrap();
+        let scope = MemoryScope::new(&db, &big_conv, true).unwrap();
+
+        let token = "bench-session-token-0123456789abcdef";
+        let expires = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339();
+        db.create_session(token, &expires).unwrap();
+
+        fn bench_us(iters: usize, mut f: impl FnMut()) -> (f64, f64) {
+            f(); // warmup
+            let mut samples = Vec::with_capacity(iters);
+            for _ in 0..iters {
+                let t0 = std::time::Instant::now();
+                f();
+                samples.push(t0.elapsed().as_secs_f64() * 1e6);
+            }
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+            (mean, samples[samples.len() / 2])
+        }
+
+        let (m_ret, p_ret) = bench_us(50, || {
+            let r = retrieve_hot_context(
+                &db,
+                &big_conv,
+                "基准人物 001",
+                Some("tg_user_001"),
+                "今天聊聊基准话题和群梗测试 Rust 异步性能优化方案",
+                &scope,
+            )
+            .unwrap();
+            assert!(!r.refs.is_empty());
+        });
+        let (m_sess, p_sess) = bench_us(500, || {
+            assert!(db.validate_session(token).unwrap());
+        });
+        let (m_ment, p_ment) = bench_us(20, || {
+            let m = resolve_conversation_mentions(&db, &big_conv, Some(("基准人物 001", "tg_user_001"))).unwrap();
+            assert!(!m.prompt_labels.is_empty());
+        });
+        let (m_cfg, p_cfg) = bench_us(500, || {
+            let _ = db.get_soul_config().unwrap();
+            let _ = db.get_memory_digest_config().unwrap();
+            let _ = db.get_chat_policy(ChannelKind::Web, &web_conv.id, false, &web_conv.title).unwrap();
+        });
+
+        println!("\n=== Hot Path Suite (400 people / 400 lore / 400 episodes / 4400 msgs) ===");
+        println!("retrieve_hot_context          mean={m_ret:>9.1}us  p50={p_ret:>9.1}us");
+        println!("validate_session              mean={m_sess:>9.1}us  p50={p_sess:>9.1}us");
+        println!("resolve_conversation_mentions mean={m_ment:>9.1}us  p50={p_ment:>9.1}us");
+        println!("config_bundle_read (3 reads)  mean={m_cfg:>9.1}us  p50={p_cfg:>9.1}us");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ── Image reply default: quote the original message when configured ─────────
 
     struct ImageScriptGateway {
