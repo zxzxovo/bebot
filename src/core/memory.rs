@@ -50,9 +50,7 @@ pub struct MemoryScope {
 impl MemoryScope {
     pub fn new(db: &Db, conv: &ConversationRecord, cross_chat: bool) -> AppResult<Self> {
         let title = conv.title.trim().to_lowercase();
-        let legacy_title = db
-            .has_unique_memory_scope_title(conv.channel, &title, &conv.id)?
-            .then_some(title);
+        let legacy_title = db.has_unique_memory_scope_title(conv.channel, &title, &conv.id)?.then_some(title);
         Ok(Self {
             conversation_id: conv.id.clone(),
             channel: conv.channel,
@@ -62,12 +60,7 @@ impl MemoryScope {
         })
     }
 
-    /// Scope for a conversation whose policy is already loaded (chat hot path).
-    pub fn from_policy(
-        db: &Db,
-        conv: &ConversationRecord,
-        policy: Option<&ChatPolicyDto>,
-    ) -> AppResult<Self> {
+    pub fn from_policy(db: &Db, conv: &ConversationRecord, policy: Option<&ChatPolicyDto>) -> AppResult<Self> {
         let cross_chat = match policy {
             Some(policy) => policy.allow_cross_chat_memory,
             None if conv.channel == ChannelKind::Web => true,
@@ -76,98 +69,47 @@ impl MemoryScope {
         Self::new(db, conv, cross_chat)
     }
 
-    /// Scope for a conversation whose policy has to be read (digest prompt, routine prompt,
-    /// `search_memory` tool). Only Web conversations have no external policy by design.
     pub fn resolve(db: &Db, conv: &ConversationRecord) -> AppResult<Self> {
         if conv.channel == ChannelKind::Web {
-            // Web records may carry an internal external_id but have no configurable policy.
             return Self::from_policy(db, conv, None);
         }
-        let policy = match conv
-            .external_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let policy = match conv.external_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(external_id) => Some(db.get_chat_policy_for_conversation(
-                &conv.id,
-                conv.channel,
-                external_id,
-                conv.is_group,
-                &conv.title,
+                &conv.id, conv.channel, external_id, conv.is_group, &conv.title,
             )?),
             None => None,
         };
         Self::from_policy(db, conv, policy.as_ref())
     }
 
-    pub fn allows_cross_chat(&self) -> bool {
-        self.cross_chat
-    }
+    pub fn allows_cross_chat(&self) -> bool { self.cross_chat }
 
-    fn owns(
-        &self,
-        conversation_id: Option<&str>,
-        channel: ChannelKind,
-        label: &str,
-        legacy_allowed: bool,
-    ) -> bool {
+    fn owns_lower(&self, conversation_id: Option<&str>, channel: ChannelKind, label_lower: &str) -> bool {
         match conversation_id {
             Some(id) => id == self.conversation_id,
-            None => {
-                legacy_allowed
-                    && channel == self.channel
-                    && self
-                        .legacy_title
-                        .as_ref()
-                        .is_some_and(|title| *title == label.trim().to_lowercase())
-            }
+            None => channel == self.channel && self.legacy_title.as_deref() == Some(label_lower),
         }
     }
 
-    fn owns_lower(
-        &self,
-        conversation_id: Option<&str>,
-        channel: ChannelKind,
-        label_lower: &str,
-    ) -> bool {
+    fn owns(&self, conversation_id: Option<&str>, channel: ChannelKind, label: &str) -> bool {
         match conversation_id {
             Some(id) => id == self.conversation_id,
-            None => {
-                channel == self.channel
-                    && self
-                        .legacy_title
-                        .as_deref()
-                        .is_some_and(|title| title == label_lower)
-            }
+            None => channel == self.channel && self.legacy_title.as_deref() == Some(label.trim().to_lowercase().as_str()),
         }
     }
 
     pub(super) fn owns_lore(&self, item: &GroupLoreDto) -> bool {
-        self.is_group
-            && self.owns(item.conversation_id.as_deref(), item.channel, &item.group_name, true)
+        self.is_group && self.owns(item.conversation_id.as_deref(), item.channel, &item.group_name)
     }
 
     pub fn allows_lore(&self, item: &GroupLoreDto) -> bool {
         self.cross_chat || self.owns_lore(item)
     }
 
-    fn owns_episode(&self, episode: &EpisodeDto) -> bool {
-        self.owns(
-            episode.conversation_id.as_deref(),
-            episode.channel,
-            &episode.scope_label,
-            true,
-        )
-    }
-
     pub fn allows_episode(&self, episode: &EpisodeDto) -> bool {
-        self.cross_chat || self.owns_episode(episode)
+        self.cross_chat || self.owns(episode.conversation_id.as_deref(), episode.channel, &episode.scope_label)
     }
 
-    /// Person events are attributed to the conversation they were written in. Events with no
-    /// attribution (added by hand in the console) describe the person itself and stay
-    /// readable everywhere; events recorded in another conversation stay there.
     pub fn allows_person_event(&self, event: &PersonMemoryDto) -> bool {
         if self.cross_chat {
             return true;
@@ -196,28 +138,27 @@ pub struct DigestSpeakers {
 }
 
 impl DigestSpeakers {
+    fn push(&mut self, name: &str, handle: Option<&str>) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        self.last_user_name = Some(name.to_string());
+        let handle = handle.map(str::trim).filter(|h| !h.is_empty()).map(ToString::to_string);
+        self.last_user_handle = handle.clone();
+        if let Some(handle) = handle {
+            self.record(name, handle);
+        } else {
+            self.names_without_handle.insert(name.to_lowercase());
+        }
+    }
+
     /// Pair every display name with its own handles and remember the identity of the last user
     /// message, resetting it on each message so a missing handle clears the previous one.
     fn from_messages(messages: &[DigestMessageRow]) -> Self {
         let mut speakers = Self::default();
         for message in messages.iter().filter(|m| m.sender_role == "user") {
-            let name = message.sender_name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            speakers.last_user_name = Some(name.to_string());
-            let handle = message
-                .sender_handle
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-                .map(ToString::to_string);
-            speakers.last_user_handle = handle.clone();
-            if let Some(handle) = handle {
-                speakers.record(name, handle);
-            } else {
-                speakers.names_without_handle.insert(name.to_lowercase());
-            }
+            speakers.push(&message.sender_name, message.sender_handle.as_deref());
         }
         speakers
     }
@@ -230,22 +171,7 @@ impl DigestSpeakers {
     {
         let mut speakers = Self::default();
         for (name, handle) in entries {
-            let name = name.trim();
-            if name.is_empty() {
-                continue;
-            }
-            speakers.last_user_name = Some(name.to_string());
-            let handle = handle
-                .as_deref()
-                .map(str::trim)
-                .filter(|h| !h.is_empty())
-                .map(ToString::to_string);
-            speakers.last_user_handle = handle.clone();
-            if let Some(handle) = handle {
-                speakers.record(name, handle);
-            } else {
-                speakers.names_without_handle.insert(name.to_lowercase());
-            }
+            speakers.push(&name, handle.as_deref());
         }
         speakers
     }
@@ -1122,14 +1048,8 @@ fn apply_digest_payload_conn(
                 None
             };
             let (person, mut write) = Db::save_digest_person_conn(
-                conn,
-                existing,
-                name,
-                p.nickname.as_deref(),
-                p.relationship.as_deref(),
-                p.summary.as_deref(),
-                &p.traits,
-                handle.map(|h| (conv.channel, h, name)),
+                conn, existing, name, p.nickname.as_deref(), p.relationship.as_deref(),
+                p.summary.as_deref(), &p.traits, handle.map(|h| (conv.channel, h, name)),
             )?;
             if p.memories.is_empty() {
                 stats.people.record(write);
@@ -1148,12 +1068,7 @@ fn apply_digest_payload_conn(
                     continue;
                 }
                 Db::append_person_memory_conn(
-                    conn,
-                    &person.id,
-                    &today,
-                    text,
-                    Some(conv.title.as_str()),
-                    Some(&conv.id),
+                    conn, &person.id, &today, text, Some(conv.title.as_str()), Some(&conv.id),
                 )?;
                 if write == DigestWrite::Skipped {
                     write = DigestWrite::Updated;
@@ -1174,14 +1089,7 @@ fn apply_digest_payload_conn(
                 continue;
             }
             Db::save_digest_person_conn(
-                conn,
-                None,
-                name,
-                None,
-                None,
-                None,
-                &[],
-                Some((conv.channel, handle, name)),
+                conn, None, name, None, None, None, &[], Some((conv.channel, handle, name)),
             )?;
             stats.people.created += 1;
         }
@@ -1194,13 +1102,7 @@ fn apply_digest_payload_conn(
                 continue;
             }
             let (_, write) = Db::upsert_lore_from_digest_conn(
-                conn,
-                &conv.title,
-                conv.channel,
-                &l.phrase,
-                &l.meaning,
-                l.origin.as_deref(),
-                &conv.id,
+                conn, &conv.title, conv.channel, &l.phrase, &l.meaning, l.origin.as_deref(), &conv.id,
             )?;
             stats.lore.record(write);
         }
@@ -1232,19 +1134,9 @@ fn apply_digest_payload_conn(
                         speakers.last_user_name().unwrap_or(conv.title.as_str())
                     }
                 });
-            let status = ep
-                .status
-                .as_deref()
-                .map(EpisodeStatus::from_db)
-                .unwrap_or(EpisodeStatus::Open);
+            let status = ep.status.as_deref().map(EpisodeStatus::from_db).unwrap_or(EpisodeStatus::Open);
             Db::upsert_episode_from_digest_conn_with_reopen(
-                conn,
-                &ep.title,
-                scope,
-                (conv.channel, &conv.id),
-                status,
-                &ep.summary,
-                ep.reopen,
+                conn, &ep.title, scope, (conv.channel, &conv.id), status, &ep.summary, ep.reopen,
             )?;
             stats.episodes += 1;
         }
@@ -1439,41 +1331,29 @@ impl MemoryDigestCoordinator {
         }
     }
 
+    fn eligible_pending(&self, conv: &ConversationRecord) -> AppResult<Option<(Option<String>, i32)>> {
+        if !self.db.is_conversation_memory_digest_enabled(conv).unwrap_or(false) {
+            return Ok(None);
+        }
+        let Some(cursor) = self.db.get_conversation_digest_cursor(&conv.id)? else {
+            return Ok(None);
+        };
+        let pending = self.db.count_pending_user_messages(&conv.id, cursor.last_msg_seq)?;
+        Ok(Some((cursor.last_digest_at, pending)))
+    }
+
     /// Lightweight synchronous check after a non-bot (`user`) message is persisted.
     /// Spawns a background task only when thresholds and dedup rules are met.
     pub fn notify_user_message(&self, conversation_id: &str) {
-        let Ok(cfg) = self.db.get_memory_digest_config() else {
-            return;
-        };
+        let Ok(cfg) = self.db.get_memory_digest_config() else { return };
         if !cfg.message_trigger_enabled {
             return;
         }
-        let Ok(Some(conv)) = self.db.get_conversation(conversation_id) else {
-            return;
-        };
-        if !self
-            .db
-            .is_conversation_memory_digest_enabled(&conv)
-            .unwrap_or(false)
-        {
-            return;
+        let Ok(Some(conv)) = self.db.get_conversation(conversation_id) else { return };
+        let Ok(Some((_, pending_user))) = self.eligible_pending(&conv) else { return };
+        if pending_user >= cfg.message_trigger_count.max(1) {
+            self.spawn_digest_for_conversation(conversation_id.to_string(), "message_count");
         }
-        let Ok(Some(cursor)) = self.db.get_conversation_digest_cursor(conversation_id) else {
-            return;
-        };
-        let Ok(pending_user) = self
-            .db
-            .count_pending_user_messages(conversation_id, cursor.last_msg_seq)
-        else {
-            return;
-        };
-
-        let required = cfg.message_trigger_count.max(1);
-        if pending_user < required {
-            return;
-        }
-
-        self.spawn_digest_for_conversation(conversation_id.to_string(), "message_count");
     }
 
     /// Start background periodic timer loop (ticks every 60s, never blocks chat turns).
@@ -1490,9 +1370,7 @@ impl MemoryDigestCoordinator {
     }
 
     pub fn run_timer_check(&self) {
-        let Ok(cfg) = self.db.get_memory_digest_config() else {
-            return;
-        };
+        let Ok(cfg) = self.db.get_memory_digest_config() else { return };
         if !cfg.timer_trigger_enabled {
             return;
         }
@@ -1501,33 +1379,14 @@ impl MemoryDigestCoordinator {
         if !is_timer_due(&cfg, last_timer_raw.as_deref(), now_utc) {
             return;
         }
-
-        let _ = self
-            .db
-            .set_memory_digest_last_timer_at(&now_utc.to_rfc3339());
-
-        let Ok(convs) = self.db.list_conversations() else {
-            return;
-        };
+        let _ = self.db.set_memory_digest_last_timer_at(&now_utc.to_rfc3339());
+        let Ok(convs) = self.db.list_conversations() else { return };
 
         for conv in convs {
-            if !self
-                .db
-                .is_conversation_memory_digest_enabled(&conv)
-                .unwrap_or(false)
-            {
-                continue;
-            }
-            let Ok(Some(cursor)) = self.db.get_conversation_digest_cursor(&conv.id) else {
+            let Ok(Some((last_digest_at, pending_user))) = self.eligible_pending(&conv) else {
                 continue;
             };
-
-            // Dedup check: cancel if digested within recent `timer_dedup_hours`
-            if is_within_dedup_hours(
-                cursor.last_digest_at.as_deref(),
-                cfg.timer_dedup_hours,
-                now_utc,
-            ) {
+            if is_within_dedup_hours(last_digest_at.as_deref(), cfg.timer_dedup_hours, now_utc) {
                 tracing::debug!(
                     conversation_id = %conv.id,
                     dedup_hours = cfg.timer_dedup_hours,
@@ -1535,42 +1394,20 @@ impl MemoryDigestCoordinator {
                 );
                 continue;
             }
-
-            let pending_user = self
-                .db
-                .count_pending_user_messages(&conv.id, cursor.last_msg_seq)
-                .unwrap_or(0);
-            if pending_user <= 0 {
-                continue;
+            if pending_user > 0 {
+                self.spawn_digest_for_conversation(conv.id, "timer");
             }
-
-            self.spawn_digest_for_conversation(conv.id, "timer");
         }
     }
 
     /// Manually queue async background digestion for all eligible conversations with unread messages.
     pub fn trigger_manual_all(&self) -> AppResult<TriggerMemoryDigestResponse> {
-        let convs = self.db.list_conversations()?;
         let mut queued = 0i32;
-
-        for conv in convs {
-            if !self
-                .db
-                .is_conversation_memory_digest_enabled(&conv)
-                .unwrap_or(false)
+        for conv in self.db.list_conversations()? {
+            if let Some((_, pending_user)) = self.eligible_pending(&conv)?
+                && pending_user > 0
+                && self.spawn_digest_for_conversation(conv.id, "manual")
             {
-                continue;
-            }
-            let Some(cursor) = self.db.get_conversation_digest_cursor(&conv.id)? else {
-                continue;
-            };
-            let pending_user = self
-                .db
-                .count_pending_user_messages(&conv.id, cursor.last_msg_seq)?;
-            if pending_user <= 0 {
-                continue;
-            }
-            if self.spawn_digest_for_conversation(conv.id, "manual") {
                 queued += 1;
             }
         }
@@ -1586,9 +1423,6 @@ impl MemoryDigestCoordinator {
         Ok(TriggerMemoryDigestResponse { queued, message })
     }
 
-    /// Re-digest one chosen conversation over an inclusive time window without touching the
-    /// production digest cursor. Applies the same idempotent dedupe/upsert rules as normal
-    /// digestion, so re-running the same window never duplicates records.
     pub async fn backfill_range(
         &self,
         conversation_id: &str,
@@ -1600,16 +1434,12 @@ impl MemoryDigestCoordinator {
             let Ok(mut schedule) = self.schedule.lock() else {
                 return Err(AppError::Internal("记忆提炼状态锁损坏".to_string()));
             };
-            let session = schedule
-                .sessions
-                .entry(conversation_id.to_string())
-                .or_default();
+            let session = schedule.sessions.entry(conversation_id.to_string()).or_default();
             if !matches!(session.owner, DigestOwner::Idle) {
                 return Err(AppError::BadRequest("该会话正在进行记忆提炼".to_string()));
             }
             session.owner = DigestOwner::Backfill;
         }
-
         let guard = InFlightGuard {
             coordinator: self.clone(),
             runtime,
@@ -1632,16 +1462,8 @@ impl MemoryDigestCoordinator {
         let Some(conv) = self.db.get_conversation(conversation_id)? else {
             return Err(AppError::NotFound("未找到该对话".to_string()));
         };
-        // A conversation whose policy opts out of memory digest takes no digest writes at all,
-        // manual ones included: the switch is the conversation's consent to be remembered.
-        if !self
-            .db
-            .is_conversation_memory_digest_enabled(&conv)
-            .unwrap_or(false)
-        {
-            return Err(AppError::BadRequest(
-                "该会话已关闭记忆提炼，请先在会话策略中开启".to_string(),
-            ));
+        if !self.db.is_conversation_memory_digest_enabled(&conv).unwrap_or(false) {
+            return Err(AppError::BadRequest("该会话已关闭记忆提炼，请先在会话策略中开启".to_string()));
         }
         let cfg = self.db.get_memory_digest_config()?;
         if !cfg.extract_people && !cfg.extract_lore && !cfg.extract_episodes {
@@ -1652,13 +1474,10 @@ impl MemoryDigestCoordinator {
             Some(raw) => Some(parse_rfc3339_utc(raw, "结束时间")?),
             None => None,
         };
-        if let Some(to_dt) = to_dt.as_ref()
-            && to_dt < &from_dt
-        {
+        if to_dt.as_ref().is_some_and(|dt| dt < &from_dt) {
             return Err(AppError::BadRequest("结束时间不能早于起始时间".to_string()));
         }
-        let from_norm = from_dt.to_rfc3339();
-        let to_norm = to_dt.as_ref().map(|dt| dt.to_rfc3339());
+        let (from_norm, to_norm) = (from_dt.to_rfc3339(), to_dt.as_ref().map(|dt| dt.to_rfc3339()));
 
         let mut response = BackfillMemoryDigestResponse {
             conversation_id: conversation_id.to_string(),
@@ -1670,9 +1489,8 @@ impl MemoryDigestCoordinator {
             episodes_updated: 0,
             message: String::new(),
         };
-        let Some((start_after, end_seq)) =
-            self.db
-                .digest_backfill_seq_bounds(conversation_id, &from_norm, to_norm.as_deref())?
+        let Some((mut scan_after, end_seq)) =
+            self.db.digest_backfill_seq_bounds(conversation_id, &from_norm, to_norm.as_deref())?
         else {
             response.message = "所选时间范围内没有可补提炼的消息。".to_string();
             return Ok(response);
@@ -1680,23 +1498,11 @@ impl MemoryDigestCoordinator {
 
         let batch_limit = cfg.max_messages_per_digest.clamp(1, 1000) as usize;
         let bot_name_lower = resolve_bot_name_lower(&self.db);
-        let mut scan_after = start_after;
-
         loop {
-            let raw_batch =
-                self.db
-                    .list_messages_for_digest(conversation_id, scan_after, batch_limit)?;
-            if raw_batch.is_empty() {
-                break;
-            }
+            let raw_batch = self.db.list_messages_for_digest(conversation_id, scan_after, batch_limit)?;
             let raw_count = raw_batch.len();
-            let batch: Vec<DigestMessageRow> = raw_batch
-                .into_iter()
-                .take_while(|m| m.seq <= end_seq)
-                .collect();
-            let Some(last_msg) = batch.last() else {
-                break;
-            };
+            let batch: Vec<DigestMessageRow> = raw_batch.into_iter().take_while(|m| m.seq <= end_seq).collect();
+            let Some(last_msg) = batch.last() else { break };
             let batch_end_seq = last_msg.seq;
             let in_window: Vec<DigestMessageRow> = batch
                 .into_iter()
@@ -1707,35 +1513,17 @@ impl MemoryDigestCoordinator {
 
             if in_window.iter().any(|m| m.sender_role == "user") {
                 let DigestPromptBundle { request, speakers } = build_digest_prompt(
-                    &self.db,
-                    &self.media,
-                    &conv,
-                    &in_window,
-                    cfg.extract_lore,
-                    Some((&from_dt, to_dt.as_ref())),
+                    &self.db, &self.media, &conv, &in_window, cfg.extract_lore, Some((&from_dt, to_dt.as_ref())),
                 )?;
-                let raw = self.llm.chat_complete(request).await?;
+                let payload = invoke_digest_model(&self.llm, request, "backfill").await?;
                 response.model_calls += 1;
-                let Some(payload) = parse_digest_json(&raw) else {
-                    return Err(AppError::Upstream(
-                        "记忆提炼模型返回了无法解析为 JSON 的内容".to_string(),
-                    ));
-                };
-                let counts = apply_backfill_payload(
-                    &self.db,
-                    &conv,
-                    &speakers,
-                    &cfg,
-                    &bot_name_lower,
-                    payload,
-                )?;
-                match counts {
+                match apply_backfill_payload(&self.db, &conv, &speakers, &cfg, &bot_name_lower, payload)? {
                     Some(stats) => {
                         stats.log_committed("backfill", &cfg);
-                        let counts = stats.changed();
-                        response.people_updated += counts.0 as i32;
-                        response.lore_updated += counts.1 as i32;
-                        response.episodes_updated += counts.2 as i32;
+                        let (p, l, e) = stats.changed();
+                        response.people_updated += p as i32;
+                        response.lore_updated += l as i32;
+                        response.episodes_updated += e as i32;
                     }
                     None => break,
                 }
@@ -1749,28 +1537,15 @@ impl MemoryDigestCoordinator {
 
         response.message = format!(
             "已补提炼 {} 条消息（{} 批，{} 次模型调用）：人物 {}、群梗 {}、话题 {}；不影响后续自动整理进度，重复执行会自动去重。",
-            response.messages_scanned,
-            response.batches,
-            response.model_calls,
-            response.people_updated,
-            response.lore_updated,
-            response.episodes_updated
+            response.messages_scanned, response.batches, response.model_calls,
+            response.people_updated, response.lore_updated, response.episodes_updated
         );
         Ok(response)
     }
 
-    fn spawn_digest_for_conversation(
-        &self,
-        conversation_id: String,
-        trigger: &'static str,
-    ) -> bool {
-        let Ok(mut schedule) = self.schedule.lock() else {
-            return false;
-        };
-        let session = schedule
-            .sessions
-            .entry(conversation_id.clone())
-            .or_default();
+    fn spawn_digest_for_conversation(&self, conversation_id: String, trigger: &'static str) -> bool {
+        let Ok(mut schedule) = self.schedule.lock() else { return false };
+        let session = schedule.sessions.entry(conversation_id.clone()).or_default();
         if trigger == "manual" {
             if let Some(retry) = session.retry.take() {
                 retry.timer.abort();
@@ -1787,26 +1562,14 @@ impl MemoryDigestCoordinator {
         run.is_some()
     }
 
-    // Release and reserve the next owner in one transition. A sleeping retry and a due
-    // retry blocked by backfill use the same slot; neither needs to poll for release.
     fn release(&self, runtime: &Handle, conversation_id: &str, failed: bool) -> bool {
-        // Preserve the original delayed recovery for a single, one-shot target. When
-        // the gateway already owns multiple attempts, use the timer only as a cooldown
-        // for real triggers. Never replay the entire policy on an idle conversation.
         let retry_automatically = failed
             && self.db.role_policy(ModelRole::Memory).is_ok_and(|p| {
                 p.retry_count == 0 && p.fallbacks.is_empty() && p.vision_model.is_none()
             });
-        let Ok(mut schedule) = self.schedule.lock() else {
-            return false;
-        };
-        let DigestSchedule {
-            sessions,
-            next_generation,
-        } = &mut *schedule;
-        let Some(session) = sessions.get_mut(conversation_id) else {
-            return false;
-        };
+        let Ok(mut schedule) = self.schedule.lock() else { return false };
+        let DigestSchedule { sessions, next_generation } = &mut *schedule;
+        let Some(session) = sessions.get_mut(conversation_id) else { return false };
         let owner = std::mem::take(&mut session.owner);
         if failed && let DigestOwner::Run(mut run) = owner {
             if retry_automatically {
@@ -1816,18 +1579,12 @@ impl MemoryDigestCoordinator {
             *next_generation += 1;
             let generation = *next_generation;
             let deadline = Instant::now() + digest_retry_delay(run.previous_failures);
-            let coord = self.clone();
-            let id = conversation_id.to_string();
+            let (coord, id) = (self.clone(), conversation_id.to_string());
             let timer = runtime.spawn(async move {
                 tokio::time::sleep_until(deadline).await;
                 coord.retry_due(id, generation);
             });
-            session.retry = Some(DigestRetry {
-                generation,
-                deadline,
-                run,
-                timer: timer.abort_handle(),
-            });
+            session.retry = Some(DigestRetry { generation, deadline, run, timer: timer.abort_handle() });
         }
         let next = session.reserve_next();
         let has_work = next.is_some() || session.retry.is_some();
@@ -1842,17 +1599,9 @@ impl MemoryDigestCoordinator {
     }
 
     fn retry_due(&self, conversation_id: String, generation: u64) {
-        let Ok(mut schedule) = self.schedule.lock() else {
-            return;
-        };
-        let Some(session) = schedule.sessions.get_mut(&conversation_id) else {
-            return;
-        };
-        if !session
-            .retry
-            .as_ref()
-            .is_some_and(|retry| retry.generation == generation)
-        {
+        let Ok(mut schedule) = self.schedule.lock() else { return };
+        let Some(session) = schedule.sessions.get_mut(&conversation_id) else { return };
+        if !session.retry.as_ref().is_some_and(|retry| retry.generation == generation) {
             return;
         }
         let run = session.reserve_next();
@@ -1879,25 +1628,12 @@ impl MemoryDigestCoordinator {
                 return;
             }
             let trigger = run.trigger;
-            let result = run_conversation_digest(
-                &coord.db,
-                &coord.media,
-                &coord.llm,
-                &conversation_id,
-                trigger,
-            )
-            .await;
-            let failed = match result {
-                Ok(_) => false,
-                Err(_) => {
-                    tracing::warn!(
-                        conversation_id = %conversation_id,
-                        trigger,
-                        "background memory digest failed"
-                    );
-                    true
-                }
-            };
+            let failed = run_conversation_digest(&coord.db, &coord.media, &coord.llm, &conversation_id, trigger)
+                .await
+                .is_err();
+            if failed {
+                tracing::warn!(conversation_id = %conversation_id, trigger, "background memory digest failed");
+            }
             if !guard.finish(failed) && !failed {
                 coord.notify_user_message(&conversation_id);
             }
@@ -1909,37 +1645,21 @@ impl MemoryDigestCoordinator {
             .get_conversation_digest_cursor(conversation_id)
             .ok()
             .flatten()
-            .is_some_and(|cursor| {
-                self.db
-                    .count_pending_user_messages(conversation_id, cursor.last_msg_seq)
-                    .is_ok_and(|count| count > 0)
-            })
+            .is_some_and(|c| self.db.count_pending_user_messages(conversation_id, c.last_msg_seq).is_ok_and(|n| n > 0))
     }
 }
 
-pub fn is_within_dedup_hours(
-    last_digest_at: Option<&str>,
-    dedup_hours: i32,
-    now_utc: DateTime<Utc>,
-) -> bool {
+pub fn is_within_dedup_hours(last_digest_at: Option<&str>, dedup_hours: i32, now_utc: DateTime<Utc>) -> bool {
     if dedup_hours <= 0 {
         return false;
     }
-    let Some(raw) = last_digest_at.filter(|s| !s.trim().is_empty()) else {
-        return false;
-    };
-    let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
-        return false;
-    };
+    let Some(raw) = last_digest_at.filter(|s| !s.trim().is_empty()) else { return false };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else { return false };
     let elapsed_secs = (now_utc - parsed.with_timezone(&Utc)).num_seconds();
     elapsed_secs >= 0 && elapsed_secs < i64::from(dedup_hours) * 3600
 }
 
-pub fn is_timer_due(
-    cfg: &MemoryDigestConfigDto,
-    last_timer_at: Option<&str>,
-    now_utc: DateTime<Utc>,
-) -> bool {
+pub fn is_timer_due(cfg: &MemoryDigestConfigDto, last_timer_at: Option<&str>, now_utc: DateTime<Utc>) -> bool {
     let last_dt = last_timer_at
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
         .map(|dt| dt.with_timezone(&Utc));
@@ -1947,10 +1667,7 @@ pub fn is_timer_due(
     match cfg.timer_interval_unit {
         MemoryDigestTimerUnit::Hours => {
             let interval_secs = i64::from(cfg.timer_interval_value.max(1)) * 3600;
-            match last_dt {
-                None => true,
-                Some(prev) => (now_utc - prev).num_seconds() >= interval_secs,
-            }
+            last_dt.is_none_or(|prev| (now_utc - prev).num_seconds() >= interval_secs)
         }
         MemoryDigestTimerUnit::Days => {
             let local_now = now_utc.with_timezone(&Local);
@@ -1960,14 +1677,7 @@ pub fn is_timer_due(
                 return false;
             }
             let days = i64::from(cfg.timer_interval_value.max(1));
-            match last_dt {
-                None => true,
-                Some(prev) => {
-                    let prev_local = prev.with_timezone(&Local);
-                    let day_diff = (local_now.date_naive() - prev_local.date_naive()).num_days();
-                    day_diff >= days
-                }
-            }
+            last_dt.is_none_or(|prev| (local_now.date_naive() - prev.with_timezone(&Local).date_naive()).num_days() >= days)
         }
     }
 }
@@ -2174,6 +1884,18 @@ fn apply_backfill_payload(
     })
 }
 
+async fn invoke_digest_model(
+    llm: &Arc<dyn LlmGateway>,
+    request: LlmRequest,
+    trigger: &'static str,
+) -> AppResult<DigestPayload> {
+    let raw = llm.chat_complete(request).await?;
+    parse_digest_json(&raw).ok_or_else(|| {
+        tracing::debug!(trigger, "memory digest returned non-JSON output");
+        AppError::Upstream("记忆提炼模型返回了无法解析为 JSON 的内容".to_string())
+    })
+}
+
 /// Runs one conversation's digest to completion.
 ///
 /// This is the single choke point every spawn path goes through: the message-count trigger,
@@ -2190,45 +1912,24 @@ async fn run_conversation_digest(
     let mut totals = (0usize, 0usize, 0usize);
 
     loop {
-        let Some(conv) = db.get_conversation(conversation_id)? else {
-            return Ok(totals);
-        };
+        let Some(conv) = db.get_conversation(conversation_id)? else { return Ok(totals) };
         if !db.is_conversation_memory_digest_enabled(&conv)? {
-            tracing::debug!(
-                trigger,
-                conversation_id,
-                "memory digest disabled by chat policy; skipping run"
-            );
+            tracing::debug!(trigger, conversation_id, "memory digest disabled by chat policy; skipping run");
             return Ok(totals);
         }
         let cfg = db.get_memory_digest_config()?;
         if !cfg.extract_people && !cfg.extract_lore && !cfg.extract_episodes {
             return Ok(totals);
         }
-        let Some(cursor) = db.get_conversation_digest_cursor(conversation_id)? else {
-            return Ok(totals);
-        };
+        let Some(cursor) = db.get_conversation_digest_cursor(conversation_id)? else { return Ok(totals) };
 
-        // Forward paging: always start from the earliest unprocessed message and use the
-        // configured batch cap instead of a fixed 1000.
         let batch_limit = cfg.max_messages_per_digest.clamp(1, 1000) as usize;
-        let messages =
-            db.list_messages_for_digest(conversation_id, cursor.last_msg_seq, batch_limit)?;
-        let Some(last_batch_msg) = messages.last() else {
-            return Ok(totals);
-        };
-        let batch_start_seq = cursor.last_msg_seq;
-        let batch_end_seq = last_batch_msg.seq;
+        let messages = db.list_messages_for_digest(conversation_id, cursor.last_msg_seq, batch_limit)?;
+        let Some(last_batch_msg) = messages.last() else { return Ok(totals) };
+        let (batch_start_seq, batch_end_seq) = (cursor.last_msg_seq, last_batch_msg.seq);
 
-        let has_user_message = messages.iter().any(|m| m.sender_role == "user");
-        if !has_user_message {
-            // Assistant-only middle page: nothing to extract, but the cursor must still move
-            // past it so later user messages are not stuck behind this page.
-            if !db.advance_conversation_digest_cursor(
-                conversation_id,
-                batch_start_seq,
-                batch_end_seq,
-            )? {
+        if !messages.iter().any(|m| m.sender_role == "user") {
+            if !db.advance_conversation_digest_cursor(conversation_id, batch_start_seq, batch_end_seq)? {
                 return Ok(totals);
             }
             continue;
@@ -2236,49 +1937,23 @@ async fn run_conversation_digest(
 
         let DigestPromptBundle { request, speakers } =
             build_digest_prompt(db, media, &conv, &messages, cfg.extract_lore, None)?;
-
-        // Network wait happens outside any database lock/transaction.
-        let raw = llm.chat_complete(request).await?;
-
-        let Some(payload) = parse_digest_json(&raw) else {
-            tracing::debug!(trigger, "memory digest returned non-JSON output");
-            return Err(AppError::Upstream(
-                "记忆提炼模型返回了无法解析为 JSON 的内容".to_string(),
-            ));
-        };
-
+        let payload = invoke_digest_model(llm, request, trigger).await?;
         let bot_name_lower = resolve_bot_name_lower(db);
-        // Short transaction: re-verify the cursor still points at this batch's start, apply
-        // the writes and advance the cursor together, rolling everything back on failure.
-        let outcome = apply_digest_payload_atomic(
-            db,
-            &conv,
-            batch_start_seq,
-            batch_end_seq,
-            &speakers,
-            &cfg,
-            &bot_name_lower,
-            payload,
-        )?;
-        match outcome {
+        match apply_digest_payload_atomic(
+            db, &conv, batch_start_seq, batch_end_seq, &speakers, &cfg, &bot_name_lower, payload,
+        )? {
             DigestApplyOutcome::Stale => {
-                tracing::debug!(
-                    trigger,
-                    conversation_id,
-                    "memory digest result became stale; skipping commit"
-                );
+                tracing::debug!(trigger, conversation_id, "memory digest result became stale; skipping commit");
                 return Ok(totals);
             }
             DigestApplyOutcome::Applied(stats) => {
                 stats.log_committed(trigger, &cfg);
-                let counts = stats.changed();
-                totals.0 += counts.0;
-                totals.1 += counts.1;
-                totals.2 += counts.2;
+                let (p, l, e) = stats.changed();
+                totals.0 += p;
+                totals.1 += l;
+                totals.2 += e;
             }
         }
-        // Loop continues until no unprocessed messages remain (drains backlog in batches,
-        // including a final partial batch, and picks up messages added during the run).
     }
 }
 
@@ -2307,9 +1982,7 @@ mod eval_tests {
         content: String,
     }
 
-    fn eval_true() -> bool {
-        true
-    }
+    fn eval_true() -> bool { true }
 
     #[derive(Deserialize)]
     struct EvalCase {
@@ -2320,15 +1993,10 @@ mod eval_tests {
         speaker_name: String,
         speaker_handle: Option<String>,
         utterance: String,
-        /// What the case checks: `retrieval` (default) inspects what the hot path recalls,
-        /// `digest_identity` inspects how one digest batch pairs speakers with identities,
-        /// `digest_delete` inspects the commit check of a digest whose conversation vanished.
         #[serde(default)]
         kind: String,
-        /// `false` stands for a conversation whose policy turned cross-chat memory off.
         #[serde(default = "eval_true")]
         allow_cross_chat: bool,
-        /// Extra rows seeded for this case only.
         #[serde(default)]
         seed: String,
         #[serde(default)]
@@ -2341,10 +2009,8 @@ mod eval_tests {
         forbid_prompt_contains: Vec<String>,
         #[serde(default)]
         digest_messages: Vec<EvalDigestMessage>,
-        /// Expected identity pairs as `<display name>=<handle>`.
         #[serde(default)]
         expect_speaker_handles: Vec<String>,
-        /// Expected identity of the last user message; absent means "carries no handle".
         #[serde(default)]
         expect_last_user_handle: Option<String>,
         #[serde(default)]
@@ -2354,183 +2020,69 @@ mod eval_tests {
     fn seed_eval_db() -> Db {
         let db = Db::open_in_memory().unwrap();
 
-        let lin = db
-            .create_person(
-                "林澄",
-                Some("澄澄"),
-                "主人 / 主要对话者",
-                "写 Rust 和前端，偏爱浅烘水洗耶加雪菲。",
-                &["浅烘耶加雪菲".into(), "Rust".into()],
-            )
-            .unwrap();
-        db.link_person_identity(&lin.id, ChannelKind::Web, "admin", "网页控制台")
-            .unwrap();
-        db.link_person_identity(&lin.id, ChannelKind::Telegram, "@lincheng", "LinCheng")
-            .unwrap();
-        db.link_person_identity(&lin.id, ChannelKind::Qq, "10482913", "林澄")
-            .unwrap();
+        let people: &[(&str, Option<&str>, &str, &str, &[&str], &[(ChannelKind, &str, &str)])] = &[
+            ("林澄", Some("澄澄"), "主人 / 主要对话者", "写 Rust 和前端，偏爱浅烘水洗耶加雪菲。", &["浅烘耶加雪菲", "Rust"], &[
+                (ChannelKind::Web, "admin", "网页控制台"),
+                (ChannelKind::Telegram, "@lincheng", "LinCheng"),
+                (ChannelKind::Qq, "10482913", "林澄"),
+            ]),
+            ("阿哲", Some("熬夜冠军"), "常驻群友 · 技术搭子", "夜猫子后端工程师，老立早睡 Flag，爱折腾客制化键盘和怪猎。", &["熬夜", "客制化键盘"], &[
+                (ChannelKind::Telegram, "@azhe_dev", "Azhe"),
+                (ChannelKind::Qq, "28491032", "阿哲睡不着"),
+            ]),
+            ("小满", None, "常驻群友 · 设计师", "视觉设计师，最近在赶周四截止的展览海报终稿。", &["冰美式", "视觉设计"], &[
+                (ChannelKind::Telegram, "@xiaoman_design", "小满"),
+            ]),
+            ("老周", None, "游戏群群友", "怪猎固定队大剑队长。", &["大剑玩家"], &[
+                (ChannelKind::Qq, "39104482", "老周不猫车"),
+            ]),
+        ];
+        for (name, nick, rel, summary, traits, ids) in people {
+            let t: Vec<String> = traits.iter().map(|s| s.to_string()).collect();
+            let p = db.create_person(name, *nick, rel, summary, &t).unwrap();
+            for (ch, handle, display) in *ids {
+                db.link_person_identity(&p.id, *ch, handle, display).unwrap();
+            }
+        }
 
-        let azhe = db
-            .create_person(
-                "阿哲",
-                Some("熬夜冠军"),
-                "常驻群友 · 技术搭子",
-                "夜猫子后端工程师，老立早睡 Flag，爱折腾客制化键盘和怪猎。",
-                &["熬夜".into(), "客制化键盘".into()],
-            )
-            .unwrap();
-        db.link_person_identity(&azhe.id, ChannelKind::Telegram, "@azhe_dev", "Azhe")
-            .unwrap();
-        db.link_person_identity(&azhe.id, ChannelKind::Qq, "28491032", "阿哲睡不着")
-            .unwrap();
+        for (group, ch, phrase, meaning) in [
+            ("周五下班喝一杯", ChannelKind::Telegram, "阿哲早睡 Flag", "阿哲宣称今晚十一点前睡的反向指标。"),
+            ("周五下班喝一杯", ChannelKind::Telegram, "续命液", "小满赶稿期每天喝的超大杯无糖冰美式。"),
+            ("周末怪猎小分队", ChannelKind::Qq, "老周换装十分钟", "开打前老周总要在集会所微调大剑珠子十分钟。"),
+            ("周末怪猎小分队", ChannelKind::Qq, "战术猫车", "被怪秒杀后的体面说法，意思是回家补药。"),
+        ] {
+            db.create_lore(group, ch, phrase, meaning, None, None).unwrap();
+        }
 
-        let xiaoman = db
-            .create_person(
-                "小满",
-                None,
-                "常驻群友 · 设计师",
-                "视觉设计师，最近在赶周四截止的展览海报终稿。",
-                &["冰美式".into(), "视觉设计".into()],
-            )
-            .unwrap();
-        db.link_person_identity(
-            &xiaoman.id,
-            ChannelKind::Telegram,
-            "@xiaoman_design",
-            "小满",
-        )
-        .unwrap();
-
-        let laozhou = db
-            .create_person(
-                "老周",
-                None,
-                "游戏群群友",
-                "怪猎固定队大剑队长。",
-                &["大剑玩家".into()],
-            )
-            .unwrap();
-        db.link_person_identity(&laozhou.id, ChannelKind::Qq, "39104482", "老周不猫车")
-            .unwrap();
-
-        db.create_lore(
-            "周五下班喝一杯",
-            ChannelKind::Telegram,
-            "阿哲早睡 Flag",
-            "阿哲宣称今晚十一点前睡的反向指标。",
-            None,
-            None,
-        )
-        .unwrap();
-        db.create_lore(
-            "周五下班喝一杯",
-            ChannelKind::Telegram,
-            "续命液",
-            "小满赶稿期每天喝的超大杯无糖冰美式。",
-            None,
-            None,
-        )
-        .unwrap();
-        db.create_lore(
-            "周末怪猎小分队",
-            ChannelKind::Qq,
-            "老周换装十分钟",
-            "开打前老周总要在集会所微调大剑珠子十分钟。",
-            None,
-            None,
-        )
-        .unwrap();
-        db.create_lore(
-            "周末怪猎小分队",
-            ChannelKind::Qq,
-            "战术猫车",
-            "被怪秒杀后的体面说法，意思是回家补药。",
-            None,
-            None,
-        )
-        .unwrap();
-
-        db.create_episode(
-            "周三下午探店：山谷焙煎",
-            "林澄",
-            ChannelKind::Web,
-            EpisodeStatus::Open,
-            "计划去试水洗耶加雪菲手冲馆，20:30 截单。",
-            None,
-        )
-        .unwrap();
-        db.create_episode(
-            "小满的展览海报终稿",
-            "周五下班喝一杯",
-            ChannelKind::Telegram,
-            EpisodeStatus::Open,
-            "周四交稿，目前在改主视觉。",
-            None,
-        )
-        .unwrap();
-        db.create_episode(
-            "周六 21:00 怪猎发车",
-            "周末怪猎小分队",
-            ChannelKind::Qq,
-            EpisodeStatus::Open,
-            "老周约好周六晚九点准时发车联机。",
-            None,
-        )
-        .unwrap();
-        db.create_episode(
-            "阿哲选购 75 配列键盘",
-            "阿哲",
-            ChannelKind::Telegram,
-            EpisodeStatus::Resolved,
-            "已下单闷音轴 75 配列键盘，等到货。",
-            None,
-        )
-        .unwrap();
+        for (title, scope, ch, status, summary) in [
+            ("周三下午探店：山谷焙煎", "林澄", ChannelKind::Web, EpisodeStatus::Open, "计划去试水洗耶加雪菲手冲馆，20:30 截单。"),
+            ("小满的展览海报终稿", "周五下班喝一杯", ChannelKind::Telegram, EpisodeStatus::Open, "周四交稿，目前在改主视觉。"),
+            ("周六 21:00 怪猎发车", "周末怪猎小分队", ChannelKind::Qq, EpisodeStatus::Open, "老周约好周六晚九点准时发车联机。"),
+            ("阿哲选购 75 配列键盘", "阿哲", ChannelKind::Telegram, EpisodeStatus::Resolved, "已下单闷音轴 75 配列键盘，等到货。"),
+        ] {
+            db.create_episode(title, scope, ch, status, summary, None).unwrap();
+        }
 
         db
     }
 
     fn seed_eval_conversation(db: &Db, case: &EvalCase) -> ConversationRecord {
         let channel = ChannelKind::from_db(&case.channel);
-        let create_chat = |channel, external_id: &str, title: &str| {
-            db.upsert_external_conversation(
-                channel,
-                external_id,
-                title,
-                case.is_group,
-                &case.speaker_name,
-            )
-            .unwrap()
+        let create_chat = |ch, external_id: &str, title: &str| {
+            db.upsert_external_conversation(ch, external_id, title, case.is_group, &case.speaker_name).unwrap()
         };
-        let add_memory = |channel, label, owner, lore, episode| {
-            db.create_lore(label, channel, lore, lore, None, owner)
-                .unwrap();
-            db.create_episode(episode, label, channel, EpisodeStatus::Open, episode, owner)
-                .unwrap();
+        let add_memory = |ch, label, owner, lore, episode| {
+            db.create_lore(label, ch, lore, lore, None, owner).unwrap();
+            db.create_episode(episode, label, ch, EpisodeStatus::Open, episode, owner).unwrap();
         };
         let title = case.chat_title.as_str();
-        let initial_title = if case.seed == "renamed_group" {
-            "旧茶会"
-        } else {
-            title
-        };
+        let initial_title = if case.seed == "renamed_group" { "旧茶会" } else { title };
         let conv = create_chat(channel, &case.id, initial_title);
         match case.seed.as_str() {
             "" => {}
             "same_name_people" => {
-                // A second "小满" on a different account: only the speaker's own identity may
-                // pick one of them.
-                let other = db
-                    .create_person(
-                        "小满",
-                        None,
-                        "同名的插画师",
-                        "另一位同名群友，画插画。",
-                        &["插画".into()],
-                    )
-                    .unwrap();
-                db.link_person_identity(&other.id, ChannelKind::Telegram, "@xiaoman_gz", "小满")
-                    .unwrap();
+                let other = db.create_person("小满", None, "同名的插画师", "另一位同名群友，画插画。", &["插画".into()]).unwrap();
+                db.link_person_identity(&other.id, ChannelKind::Telegram, "@xiaoman_gz", "小满").unwrap();
             }
             "scoped_namesakes" => {
                 let outside = create_chat(channel, "outside", "另一个测试群");
@@ -2549,41 +2101,18 @@ mod eval_tests {
                 }
             }
             "manual_events" => {
-                let lin = db
-                    .find_person_by_identity(ChannelKind::Web, "admin")
-                    .unwrap()
-                    .unwrap();
-                db.append_person_memory(
-                    &lin.id,
-                    "2025-11-02",
-                    "在市区手冲馆试豆，评价一般。",
-                    Some("手动记录"),
-                    None,
-                )
-                .unwrap();
-                db.append_person_memory(
-                    &lin.id,
-                    "2025-06-15",
-                    "换了新的显示器支架。",
-                    Some("手动记录"),
-                    None,
-                )
-                .unwrap();
+                let lin = db.find_person_by_identity(ChannelKind::Web, "admin").unwrap().unwrap();
+                for (date, text) in [
+                    ("2025-11-02", "在市区手冲馆试豆，评价一般。"),
+                    ("2025-06-15", "换了新的显示器支架。"),
+                ] {
+                    db.append_person_memory(&lin.id, date, text, Some("手动记录"), None).unwrap();
+                }
             }
             "renamed_group" => {
-                add_memory(
-                    channel,
-                    initial_title,
-                    Some(&conv.id),
-                    "暗号咖啡",
-                    "咖啡烘焙会",
-                );
-                for (topic, status) in [
-                    ("桌游聚会", EpisodeStatus::Stale),
-                    ("手冲体验", EpisodeStatus::Resolved),
-                ] {
-                    db.create_episode(topic, initial_title, channel, status, topic, Some(&conv.id))
-                        .unwrap();
+                add_memory(channel, initial_title, Some(&conv.id), "暗号咖啡", "咖啡烘焙会");
+                for (topic, status) in [("桌游聚会", EpisodeStatus::Stale), ("手冲体验", EpisodeStatus::Resolved)] {
+                    db.create_episode(topic, initial_title, channel, status, topic, Some(&conv.id)).unwrap();
                 }
                 let renamed = create_chat(channel, &case.id, title);
                 assert_eq!(renamed.id, conv.id);
@@ -2603,8 +2132,7 @@ mod eval_tests {
             "recreated_group" => {
                 add_memory(channel, title, Some(&conv.id), "旧群暗号", "旧群聚会");
                 add_memory(channel, title, Some(&conv.id), "星空晚餐", "海边徒步");
-                db.delete_conversations(std::slice::from_ref(&conv.id), false)
-                    .unwrap();
+                db.delete_conversations(std::slice::from_ref(&conv.id), false).unwrap();
                 let replacement = create_chat(channel, &case.id, title);
                 assert_ne!(replacement.id, conv.id);
                 return replacement;
@@ -2616,101 +2144,43 @@ mod eval_tests {
 
     fn run_retrieval_case(case: &EvalCase) {
         let db = seed_eval_db();
-
-        // Special mutation tests for E17 (manual edit) and E18 (manual forget)
         if case.id == "E17" {
-            let lin = db
-                .find_person_by_identity(ChannelKind::Web, "admin")
-                .unwrap()
-                .unwrap();
-            db.update_person(
-                &lin.id,
-                &lin.name,
-                lin.nickname.as_deref(),
-                &lin.relationship,
-                "最近戒掉咖啡，改喝冷泡乌龙茶。",
-                &["冷泡乌龙茶".into()],
-            )
-            .unwrap();
+            let lin = db.find_person_by_identity(ChannelKind::Web, "admin").unwrap().unwrap();
+            db.update_person(&lin.id, &lin.name, lin.nickname.as_deref(), &lin.relationship, "最近戒掉咖啡，改喝冷泡乌龙茶。", &["冷泡乌龙茶".into()]).unwrap();
         } else if case.id == "E18" {
-            let xiaoman = db
-                .find_person_by_identity(ChannelKind::Telegram, "@xiaoman_design")
-                .unwrap()
-                .unwrap();
+            let xiaoman = db.find_person_by_identity(ChannelKind::Telegram, "@xiaoman_design").unwrap().unwrap();
             db.delete_person(&xiaoman.id).unwrap();
         }
         let conv = seed_eval_conversation(&db, case);
         let scope = MemoryScope::new(&db, &conv, case.allow_cross_chat).unwrap();
         let retrieved = retrieve_hot_context(
-            &db,
-            &conv,
-            &case.speaker_name,
-            case.speaker_handle.as_deref(),
-            &case.utterance,
-            &scope,
+            &db, &conv, &case.speaker_name, case.speaker_handle.as_deref(), &case.utterance, &scope,
         )
         .unwrap();
 
         let titles: Vec<&str> = retrieved.refs.iter().map(|r| r.title.as_str()).collect();
-
         for expected in &case.expect_ref_titles {
-            assert!(
-                titles.iter().any(|t| t.contains(expected)),
-                "[{}] expected memory ref containing '{}', got {:?}",
-                case.id,
-                expected,
-                titles
-            );
+            assert!(titles.iter().any(|t| t.contains(expected)), "[{}] expected memory ref containing '{expected}', got {titles:?}", case.id);
         }
-
         for forbidden in &case.forbid_ref_titles {
-            assert!(
-                !titles.iter().any(|t| t.contains(forbidden)),
-                "[{}] forbidden memory ref '{}' leaked in {:?}",
-                case.id,
-                forbidden,
-                titles
-            );
+            assert!(!titles.iter().any(|t| t.contains(forbidden)), "[{}] forbidden memory ref '{forbidden}' leaked in {titles:?}", case.id);
         }
-
         for expected in &case.expect_prompt_contains {
-            assert!(
-                retrieved.prompt_block.contains(expected),
-                "[{}] expected the prompt to mention '{}', got:\n{}",
-                case.id,
-                expected,
-                retrieved.prompt_block
-            );
+            assert!(retrieved.prompt_block.contains(expected), "[{}] expected prompt to mention '{expected}', got:\n{}", case.id, retrieved.prompt_block);
         }
-
         for forbidden in &case.forbid_prompt_contains {
-            assert!(
-                !retrieved.prompt_block.contains(forbidden),
-                "[{}] the prompt must not mention '{}', got:\n{}",
-                case.id,
-                forbidden,
-                retrieved.prompt_block
-            );
+            assert!(!retrieved.prompt_block.contains(forbidden), "[{}] prompt must not mention '{forbidden}', got:\n{}", case.id, retrieved.prompt_block);
         }
-
         if case.id == "E17" {
-            let lin_ref = retrieved
-                .refs
-                .iter()
-                .find(|r| r.kind == "person" && r.title.contains("林澄"))
-                .expect("expected 林澄 person ref");
-            assert!(lin_ref.snippet.contains("冷泡乌龙茶"));
-            assert!(!lin_ref.snippet.contains("耶加雪菲"));
+            let lin_ref = retrieved.refs.iter().find(|r| r.kind == "person" && r.title.contains("林澄")).expect("expected 林澄 person ref");
+            assert!(lin_ref.snippet.contains("冷泡乌龙茶") && !lin_ref.snippet.contains("耶加雪菲"));
         }
         if case.id == "E18" {
             assert!(!titles.iter().any(|t| t.contains("小满 ·")));
         }
     }
 
-    /// One digest batch: the identities the prompt pairs with each speaker must be the ones
-    /// that speaker actually used, and the last user message's own identity must never be
-    /// borrowed from an earlier speaker.
-    fn run_digest_identity_case(case: &EvalCase) {
+    fn prepare_eval_digest_case(case: &EvalCase) -> (Db, ConversationRecord, DigestPromptBundle) {
         let db = seed_eval_db();
         let conv = db
             .upsert_external_conversation_for_account(
@@ -2722,108 +2192,41 @@ mod eval_tests {
                 &case.speaker_name,
             )
             .unwrap();
-        for message in &case.digest_messages {
-            db.append_message_with_handle(
-                &conv.id,
-                None,
-                "user",
-                &message.sender_name,
-                message.sender_handle.as_deref(),
-                &message.content,
-            )
-            .unwrap();
+        for m in &case.digest_messages {
+            db.append_message_with_handle(&conv.id, None, "user", &m.sender_name, m.sender_handle.as_deref(), &m.content)
+                .unwrap();
         }
         let rows = db.list_messages_for_digest(&conv.id, 0, 100).unwrap();
         let bundle = build_digest_prompt(&db, &digest_media(), &conv, &rows, true, None).unwrap();
+        (db, conv, bundle)
+    }
 
+    fn run_digest_identity_case(case: &EvalCase) {
+        let (_db, _conv, bundle) = prepare_eval_digest_case(case);
         for pair in &case.expect_speaker_handles {
-            let (name, handles) = pair.split_once('=').unwrap_or_else(|| {
-                panic!("[{}] bad expect_speaker_handles entry '{pair}'", case.id)
-            });
-            // `<name>=<handle>` for one handle, `<name>=<handle>|<handle>` when the same
-            // display name spoke with several distinct handles.
-            assert_eq!(
-                bundle.speakers.handles_for(name).join("|"),
-                handles,
-                "[{}] '{}' must be paired with exactly its own handles",
-                case.id,
-                name
-            );
+            let (name, handles) = pair.split_once('=').unwrap_or_else(|| panic!("[{}] bad expect_speaker_handles entry '{pair}'", case.id));
+            assert_eq!(bundle.speakers.handles_for(name).join("|"), handles, "[{}] '{name}' must be paired with its own handles", case.id);
         }
-        assert_eq!(
-            bundle.speakers.last_user_handle().map(ToString::to_string),
-            case.expect_last_user_handle,
-            "[{}] last user identity leaked from another speaker",
-            case.id
-        );
-
+        assert_eq!(bundle.speakers.last_user_handle().map(ToString::to_string), case.expect_last_user_handle, "[{}] last user identity leaked", case.id);
         let transcript = &bundle.request.messages[0].content;
         for expected in &case.expect_prompt_contains {
-            assert!(
-                transcript.contains(expected),
-                "[{}] expected the digest prompt to mention '{}', got:\n{}",
-                case.id,
-                expected,
-                transcript
-            );
+            assert!(transcript.contains(expected), "[{}] expected digest prompt to mention '{expected}', got:\n{transcript}", case.id);
         }
     }
 
-    /// A digest whose conversation was deleted while the model call was in flight must commit
-    /// nothing: no person, lore, episode or person event, and no cursor move.
     fn run_digest_delete_case(case: &EvalCase) {
-        let db = seed_eval_db();
-        let conv = db
-            .upsert_external_conversation_for_account(
-                ChannelKind::from_db(&case.channel),
-                None,
-                &format!("eval-{}", case.id),
-                &case.chat_title,
-                case.is_group,
-                &case.speaker_name,
-            )
-            .unwrap();
-        for message in &case.digest_messages {
-            db.append_message_with_handle(
-                &conv.id,
-                None,
-                "user",
-                &message.sender_name,
-                message.sender_handle.as_deref(),
-                &message.content,
-            )
-            .unwrap();
-        }
-        let rows = db.list_messages_for_digest(&conv.id, 0, 100).unwrap();
-        let bundle = build_digest_prompt(&db, &digest_media(), &conv, &rows, true, None).unwrap();
-        let payload = parse_digest_json(
-            case.digest_payload
-                .as_deref()
-                .expect("digest_delete case needs a digest_payload"),
-        )
-        .expect("digest_delete payload must parse");
+        let (db, conv, bundle) = prepare_eval_digest_case(case);
+        let payload = parse_digest_json(case.digest_payload.as_deref().expect("digest_delete case needs a digest_payload"))
+            .expect("digest_delete payload must parse");
+        let before = (db.list_people().unwrap().len(), db.list_lore().unwrap().len(), db.list_episodes().unwrap().len());
 
-        let before_people = db.list_people().unwrap().len();
-        let before_lore = db.list_lore().unwrap().len();
-        let before_episodes = db.list_episodes().unwrap().len();
-
-        // The model call is in flight when the conversation goes away.
-        db.delete_conversations(std::slice::from_ref(&conv.id), false)
-            .unwrap();
-
+        db.delete_conversations(std::slice::from_ref(&conv.id), false).unwrap();
         let counts = apply_backfill_payload(
-            &db,
-            &conv,
-            &bundle.speakers,
-            &MemoryDigestConfigDto::default(),
-            &resolve_bot_name_lower(&db),
-            payload,
+            &db, &conv, &bundle.speakers, &MemoryDigestConfigDto::default(), &resolve_bot_name_lower(&db), payload,
         )
         .unwrap();
         assert!(counts.is_none(), "[{}] commit must be refused", case.id);
-        assert_eq!(db.list_people().unwrap().len(), before_people);
-        assert_eq!(db.list_lore().unwrap().len(), before_lore);
-        assert_eq!(db.list_episodes().unwrap().len(), before_episodes);
+        assert_eq!((db.list_people().unwrap().len(), db.list_lore().unwrap().len(), db.list_episodes().unwrap().len()), before);
         assert!(db.get_conversation(&conv.id).unwrap().is_none());
     }
 
@@ -2831,46 +2234,23 @@ mod eval_tests {
     fn lore_reference_is_bounded_to_prior_group_text_and_the_backfill_window() {
         let db = Db::open_in_memory().unwrap();
         let chat = |id: &str, group| {
-            db.upsert_external_conversation_for_account(
-                ChannelKind::Qq,
-                None,
-                id,
-                "周末桌游",
-                group,
-                "小满",
-            )
-            .unwrap()
+            db.upsert_external_conversation_for_account(ChannelKind::Qq, None, id, "周末桌游", group, "小满").unwrap()
         };
-        let conv = chat("group-a", true);
-        let other = chat("group-b", true);
-        let private = chat("friend", false);
-        let add = |conv: &ConversationRecord, role, text: &str| {
-            db.append_message_with_handle(&conv.id, None, role, "阿哲", Some("earlier"), text)
-                .unwrap();
+        let (conv, other, private) = (chat("group-a", true), chat("group-b", true), chat("friend", false));
+        let add = |c: &ConversationRecord, role, text: &str| {
+            db.append_message_with_handle(&c.id, None, role, "阿哲", Some("earlier"), text).unwrap();
         };
         add(&conv, "user", "超出上限");
         for i in 0..19 {
             add(&conv, "user", &format!("第{i}轮"));
         }
-        add(
-            &conv,
-            "user",
-            &format!("冰美式叫续命液{}截去", "茶".repeat(100)),
-        );
+        add(&conv, "user", &format!("冰美式叫续命液{}截去", "茶".repeat(100)));
         add(&conv, "assistant", "机器人回复");
         add(&conv, "user", "[图片]");
         add(&other, "user", "其他群发言");
         add(&private, "user", "私聊内容");
         for c in [&conv, &private] {
-            db.append_message_with_handle(
-                &c.id,
-                None,
-                "user",
-                "小满",
-                Some("current"),
-                "再来一杯续命液",
-            )
-            .unwrap();
+            db.append_message_with_handle(&c.id, None, "user", "小满", Some("current"), "再来一杯续命液").unwrap();
         }
         let rows = db.list_messages_for_digest(&conv.id, 0, 100).unwrap();
         let batch = &rows[rows.len() - 1..];
@@ -2878,79 +2258,29 @@ mod eval_tests {
         let result = build_digest_prompt(&db, &digest_media(), &conv, batch, true, None).unwrap();
         assert!(result.speakers.handles_for("阿哲").is_empty());
         let text = &result.request.messages[0].content;
-        assert!(text.contains("第0轮"));
-        assert!(text.contains("冰美式叫续命液"));
+        assert!(text.contains("第0轮") && text.contains("冰美式叫续命液"));
         assert_eq!(text.matches("再来一杯续命液").count(), 1);
-        for forbidden in [
-            "超出上限",
-            "机器人回复",
-            "[图片]",
-            "其他群发言",
-            "私聊内容",
-            "未来发言",
-            "截去",
-            "earlier",
-        ] {
+        for forbidden in ["超出上限", "机器人回复", "[图片]", "其他群发言", "私聊内容", "未来发言", "截去", "earlier"] {
             assert!(!text.contains(forbidden), "unexpected {forbidden}");
         }
-        let from = Utc::now() + chrono::Duration::days(1);
-        let start = Utc::now() - chrono::Duration::days(1);
+        let (from, start) = (Utc::now() + chrono::Duration::days(1), Utc::now() - chrono::Duration::days(1));
         let private_rows = db.list_messages_for_digest(&private.id, 0, 10).unwrap();
         for bundle in [
-            build_digest_prompt(
-                &db,
-                &digest_media(),
-                &private,
-                &private_rows[1..],
-                true,
-                None,
-            ),
+            build_digest_prompt(&db, &digest_media(), &private, &private_rows[1..], true, None),
             build_digest_prompt(&db, &digest_media(), &conv, batch, false, None),
-            build_digest_prompt(
-                &db,
-                &digest_media(),
-                &conv,
-                batch,
-                true,
-                Some((&from, None)),
-            ),
-            build_digest_prompt(
-                &db,
-                &digest_media(),
-                &conv,
-                batch,
-                true,
-                Some((&start, Some(&start))),
-            ),
+            build_digest_prompt(&db, &digest_media(), &conv, batch, true, Some((&from, None))),
+            build_digest_prompt(&db, &digest_media(), &conv, batch, true, Some((&start, Some(&start)))),
         ] {
-            assert!(
-                !bundle.unwrap().request.messages[0]
-                    .content
-                    .contains("同群早前发言")
-            );
+            assert!(!bundle.unwrap().request.messages[0].content.contains("同群早前发言"));
         }
-        let included = build_digest_prompt(
-            &db,
-            &digest_media(),
-            &conv,
-            batch,
-            true,
-            Some((&start, Some(&from))),
-        )
-        .unwrap();
-        assert!(
-            included.request.messages[0]
-                .content
-                .contains("冰美式叫续命液")
-        );
+        let included = build_digest_prompt(&db, &digest_media(), &conv, batch, true, Some((&start, Some(&from)))).unwrap();
+        assert!(included.request.messages[0].content.contains("冰美式叫续命液"));
     }
 
     #[test]
     fn memory_eval_dataset_passes_all_cases() {
-        let eval_raw = include_str!("../../eval/memory_eval.json");
-        let dataset: EvalFile = serde_json::from_str(eval_raw).unwrap();
+        let dataset: EvalFile = serde_json::from_str(include_str!("../../eval/memory_eval.json")).unwrap();
         assert_eq!(dataset.cases.len(), 34);
-
         for case in &dataset.cases {
             match case.kind.as_str() {
                 "" | "retrieval" => run_retrieval_case(case),
@@ -2964,177 +2294,86 @@ mod eval_tests {
     #[test]
     fn automatic_digest_only_writes_lore_for_the_persisted_group() {
         let db = Db::open_in_memory().unwrap();
-        let channel = ChannelKind::Telegram;
-        let private = db
-            .upsert_external_conversation(channel, "201", "Private room", false, "Peer")
-            .unwrap();
-        let group = db
-            .upsert_external_conversation(channel, "-201", "Group room", true, "Peer")
-            .unwrap();
+        let ch = ChannelKind::Telegram;
+        let private = db.upsert_external_conversation(ch, "201", "Private room", false, "Peer").unwrap();
+        let group = db.upsert_external_conversation(ch, "-201", "Group room", true, "Peer").unwrap();
         let payload = || {
-            parse_digest_json(r#"{"people_updates":[],"lore_updates":[{"phrase":"test phrase","meaning":"group detail"}],"episode_updates":[]}"#)
-                .unwrap()
+            parse_digest_json(r#"{"people_updates":[],"lore_updates":[{"phrase":"test phrase","meaning":"group detail"}],"episode_updates":[]}"#).unwrap()
         };
-        let (_, lore, _) = apply_digest_payload(&db, &private, None, "Peer", payload()).unwrap();
-        assert_eq!(lore, 0);
-        let mut stale_classification = private;
-        stale_classification.is_group = true;
-        assert!(matches!(
-            apply_digest_payload(&db, &stale_classification, None, "Peer", payload()),
-            Err(AppError::BadRequest(_))
-        ));
+        assert_eq!(apply_digest_payload(&db, &private, None, "Peer", payload()).unwrap().1, 0);
+        let mut stale = private;
+        stale.is_group = true;
+        assert!(matches!(apply_digest_payload(&db, &stale, None, "Peer", payload()), Err(AppError::BadRequest(_))));
         assert!(db.list_lore().unwrap().is_empty());
-        let (_, lore, _) = apply_digest_payload(&db, &group, None, "Peer", payload()).unwrap();
-        assert_eq!(lore, 1);
+        assert_eq!(apply_digest_payload(&db, &group, None, "Peer", payload()).unwrap().1, 1);
         assert_eq!(db.list_lore().unwrap()[0].conversation_id.as_deref(), Some(group.id.as_str()));
     }
 
     #[test]
     fn cold_path_digest_parses_fenced_json_and_deduplicates() {
         let db = Db::open_in_memory().unwrap();
-        let conv = db
-            .upsert_external_conversation(ChannelKind::Telegram, "-1001", "周末咖啡群", true, "小李")
-            .unwrap();
-
-        let llm_output = r#"```json
+        let conv = db.upsert_external_conversation(ChannelKind::Telegram, "-1001", "周末咖啡群", true, "小李").unwrap();
+        let parsed = parse_digest_json(r#"```json
 {
-  "people_updates": [
-    { "name": "小李", "nickname": "李子", "relationship": "咖啡群群友", "summary": "喜欢瑰夏手冲", "traits": ["瑰夏", "手冲"], "handle": "@xiaoli" }
-  ],
-  "lore_updates": [
-    { "phrase": "早C晚A", "meaning": "白天喝手冲晚上喝精酿", "origin": "周五群聊" }
-  ],
-  "episode_updates": [
-    { "title": "周日烘焙分享会", "scope_label": "周末咖啡群", "summary": "周日下午三点带豆子盲测", "status": "open" }
-  ]
+  "people_updates": [{ "name": "小李", "nickname": "李子", "relationship": "咖啡群群友", "summary": "喜欢瑰夏手冲", "traits": ["瑰夏", "手冲"], "handle": "@xiaoli" }],
+  "lore_updates": [{ "phrase": "早C晚A", "meaning": "白天喝手冲晚上喝精酿", "origin": "周五群聊" }],
+  "episode_updates": [{ "title": "周日烘焙分享会", "scope_label": "周末咖啡群", "summary": "周日下午三点带豆子盲测", "status": "open" }]
 }
-```"#;
+```"#).expect("should parse fenced JSON");
+        assert_eq!(apply_digest_payload(&db, &conv, Some("@xiaoli"), "小李", parsed).unwrap(), (1, 1, 1));
 
-        let parsed = parse_digest_json(llm_output).expect("should parse fenced JSON");
-        let (p, l, e) = apply_digest_payload(&db, &conv, Some("@xiaoli"), "小李", parsed).unwrap();
-        assert_eq!((p, l, e), (1, 1, 1));
-
-        // Applying a second update for the same person/episode updates in place instead of duplicating
-        let second = parse_digest_json(
-            r#"{
-              "people_updates": [
-                { "name": "小李", "nickname": null, "relationship": null, "summary": "喜欢瑰夏手冲，刚买了手摇磨豆机", "traits": ["手摇磨豆机"], "handle": "@xiaoli" }
-              ],
-              "lore_updates": [],
-              "episode_updates": [
-                { "title": "周日烘焙分享会", "scope_label": "周末咖啡群", "summary": "已顺利结束", "status": "resolved" }
-              ]
-            }"#,
-        )
-        .unwrap();
+        let second = parse_digest_json(r#"{
+          "people_updates": [{ "name": "小李", "nickname": null, "relationship": null, "summary": "喜欢瑰夏手冲，刚买了手摇磨豆机", "traits": ["手摇磨豆机"], "handle": "@xiaoli" }],
+          "lore_updates": [],
+          "episode_updates": [{ "title": "周日烘焙分享会", "scope_label": "周末咖啡群", "summary": "已顺利结束", "status": "resolved" }]
+        }"#).unwrap();
         apply_digest_payload(&db, &conv, Some("@xiaoli"), "小李", second).unwrap();
 
         let people = db.list_people().unwrap();
-        assert_eq!(people.len(), 1);
-        assert_eq!(people[0].traits.len(), 3);
-        assert_eq!(people[0].identities.len(), 1);
-
+        assert_eq!((people.len(), people[0].traits.len(), people[0].identities.len()), (1, 3, 1));
         let eps = db.list_episodes().unwrap();
-        assert_eq!(eps.len(), 1);
-        assert_eq!(eps[0].status, EpisodeStatus::Resolved);
+        assert_eq!((eps.len(), eps[0].status), (1, EpisodeStatus::Resolved));
     }
 
     #[test]
     fn digest_dedup_and_multi_speaker_group_extraction_work_without_bot_reply() {
         let db = Db::open_in_memory().unwrap();
         let group = db
-            .upsert_external_conversation_for_account(
-                ChannelKind::Qq,
-                Some("ch-qq"),
-                "group:999001",
-                "周末桌游群",
-                true,
-                "阿强",
-            )
+            .upsert_external_conversation_for_account(ChannelKind::Qq, Some("ch-qq"), "group:999001", "周末桌游群", true, "阿强")
             .unwrap();
-
-        // Simulate active group conversation where bot never replies (3 non-bot messages + 2 bot messages)
-        db.append_message_with_handle(
-            &group.id,
-            None,
-            "user",
-            "阿强",
-            Some("10001"),
-            "我周末带璀璨宝石",
-        )
-        .unwrap();
-        db.append_message_with_handle(
-            &group.id,
-            None,
-            "user",
-            "小美",
-            Some("10002"),
-            "我带卡坦岛和热可可",
-        )
-        .unwrap();
-        db.append_message(&group.id, None, "assistant", "BeBot", "听起来不错")
-            .unwrap();
-        db.append_message_with_handle(
-            &group.id,
-            None,
-            "user",
-            "老王",
-            Some("10003"),
-            "我买披萨带过去",
-        )
-        .unwrap();
-        db.append_message(&group.id, None, "assistant", "BeBot", "记得留一块")
-            .unwrap();
-
-        // Only non-bot user messages should be counted
+        for (role, name, handle, text) in [
+            ("user", "阿强", Some("10001"), "我周末带璀璨宝石"),
+            ("user", "小美", Some("10002"), "我带卡坦岛和热可可"),
+            ("assistant", "BeBot", None, "听起来不错"),
+            ("user", "老王", Some("10003"), "我买披萨带过去"),
+            ("assistant", "BeBot", None, "记得留一块"),
+        ] {
+            db.append_message_with_handle(&group.id, None, role, name, handle, text).unwrap();
+        }
         assert_eq!(db.count_pending_user_messages(&group.id, 0).unwrap(), 3);
 
-        // Speaker pairing keeps each distinct speaker with their own handle
         let rows = db.list_messages_for_digest(&group.id, 0, 20).unwrap();
         let speakers = DigestSpeakers::from_messages(&rows);
-        assert_eq!(speakers.handles_for("阿强"), vec!["10001".to_string()]);
-        assert_eq!(speakers.handles_for("小美"), vec!["10002".to_string()]);
-        assert_eq!(speakers.handles_for("老王"), vec!["10003".to_string()]);
+        for (name, handle) in [("阿强", "10001"), ("小美", "10002"), ("老王", "10003")] {
+            assert_eq!(speakers.handles_for(name), vec![handle.to_string()]);
+        }
 
-        let payload = parse_digest_json(
-            r#"{
-              "people_updates": [
-                { "name": "阿强", "nickname": null, "relationship": "桌游群群友", "summary": "喜欢璀璨宝石", "traits": ["璀璨宝石"], "handle": "10001" },
-                { "name": "小美", "nickname": null, "relationship": "桌游群群友", "summary": "喜欢卡坦岛和热可可", "traits": ["卡坦岛"], "handle": "10002" },
-                { "name": "老王", "nickname": null, "relationship": "桌游群群友", "summary": "负责买披萨", "traits": ["披萨"], "handle": "10003" }
-              ],
-              "lore_updates": [],
-              "episode_updates": []
-            }"#,
-        )
-        .unwrap();
+        let payload = parse_digest_json(r#"{
+          "people_updates": [
+            { "name": "阿强", "nickname": null, "relationship": "桌游群群友", "summary": "喜欢璀璨宝石", "traits": ["璀璨宝石"], "handle": "10001" },
+            { "name": "小美", "nickname": null, "relationship": "桌游群群友", "summary": "喜欢卡坦岛和热可可", "traits": ["卡坦岛"], "handle": "10002" },
+            { "name": "老王", "nickname": null, "relationship": "桌游群群友", "summary": "负责买披萨", "traits": ["披萨"], "handle": "10003" }
+          ],
+          "lore_updates": [], "episode_updates": []
+        }"#).unwrap();
+        assert_eq!(
+            apply_digest_payload_with_speakers(&db, &group, &speakers, &MemoryDigestConfigDto::default(), payload).unwrap().0,
+            3
+        );
+        for handle in ["10001", "10002", "10003"] {
+            assert!(db.find_person_by_identity(ChannelKind::Qq, handle).unwrap().is_some());
+        }
 
-        let (p, _, _) = apply_digest_payload_with_speakers(
-            &db,
-            &group,
-            &speakers,
-            &MemoryDigestConfigDto::default(),
-            payload,
-        )
-        .unwrap();
-        assert_eq!(p, 3);
-        assert!(
-            db.find_person_by_identity(ChannelKind::Qq, "10001")
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            db.find_person_by_identity(ChannelKind::Qq, "10002")
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            db.find_person_by_identity(ChannelKind::Qq, "10003")
-                .unwrap()
-                .is_some()
-        );
-
-        // Timer dedup window check
         let now = Utc::now();
         let recent_iso = (now - chrono::Duration::hours(2)).to_rfc3339();
         let old_iso = (now - chrono::Duration::hours(8)).to_rfc3339();
@@ -3142,19 +2381,11 @@ mod eval_tests {
         assert!(!is_within_dedup_hours(Some(&old_iso), 6, now));
         assert!(!is_within_dedup_hours(Some(&recent_iso), 0, now));
 
-        // Marking digested advances cursor so pending non-bot count resets to 0
         let last_seq = rows.last().unwrap().seq;
         db.mark_conversation_digested(&group.id, last_seq).unwrap();
-        let cursor = db
-            .get_conversation_digest_cursor(&group.id)
-            .unwrap()
-            .unwrap();
+        let cursor = db.get_conversation_digest_cursor(&group.id).unwrap().unwrap();
         assert_eq!(cursor.last_msg_seq, last_seq);
-        assert_eq!(
-            db.count_pending_user_messages(&group.id, cursor.last_msg_seq)
-                .unwrap(),
-            0
-        );
+        assert_eq!(db.count_pending_user_messages(&group.id, cursor.last_msg_seq).unwrap(), 0);
     }
 }
 

@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::db::cache::{EpisodesIndex, IndexedEpisode, IndexedLore, LoreIndex, PeopleIndex};
 use crate::db::soul::memory_dedupe_key;
-use crate::db::{Db, format_display_time, now_iso, parse_json_or_default, query_vec};
+use crate::db::{Db, format_display_time, now_iso, parse_json_or_default, query_opt, query_vec};
 use crate::error::{AppError, AppResult};
 use crate::types::{
     ChannelKind, EpisodeDto, EpisodeStatus, GroupLoreDto, PersonDto, PersonMemoryDto,
@@ -23,37 +23,87 @@ pub(crate) enum DigestWrite {
     Skipped,
 }
 
+const PERSON_SELECT: &str =
+    "SELECT id, name, nickname, relationship, summary, traits_json, last_seen_at FROM people";
+const IDENTITY_SELECT: &str =
+    "SELECT id, person_id, channel, handle, display_name FROM person_identities";
+const PERSON_MEMORY_COLS: &str =
+    "id, person_id, event_date, event_text, source_label, conversation_id, created_at";
+const LORE_SELECT: &str = "SELECT id, group_name, channel, conversation_id,
+        CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM conversations c WHERE c.id = l.conversation_id
+        ) THEN 1 ELSE 0 END,
+        phrase, meaning, origin, updated_at
+ FROM group_lore l";
+const EPISODE_SELECT: &str = "SELECT id, title, scope_label, channel, conversation_id,
+        CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
+            SELECT 1 FROM conversations c WHERE c.id = episodes.conversation_id
+        ) THEN 1 ELSE 0 END,
+        status, summary, updated_at
+ FROM episodes";
+const EPISODE_ORDER: &str =
+    "ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END, updated_at DESC";
+
+fn merge_traits(base: &[String], additions: &[String], trim_even_if_unchanged: bool) -> Vec<String> {
+    let mut merged = base.to_vec();
+    for item in additions {
+        let clean = item.trim();
+        if !clean.is_empty() && !merged.iter().any(|t| t.eq_ignore_ascii_case(clean)) {
+            merged.push(clean.to_string());
+        }
+    }
+    if merged.len() > 10 && (trim_even_if_unchanged || merged.len() > base.len()) {
+        merged.drain(0..merged.len() - 10);
+    }
+    merged
+}
+
+fn delete_by_id(conn: &Connection, sql: &str, params: impl rusqlite::Params, missing_msg: &str) -> AppResult<()> {
+    if conn.execute(sql, params)? == 0 {
+        return Err(AppError::NotFound(missing_msg.to_string()));
+    }
+    Ok(())
+}
+
+fn normalize_event_fields(event_date: &str, event_text: &str) -> AppResult<(String, String)> {
+    let text = event_text.trim();
+    if text.is_empty() {
+        return Err(AppError::BadRequest("请填写人物记忆".to_string()));
+    }
+    let date = if event_date.trim().is_empty() {
+        now_iso().chars().take(10).collect()
+    } else {
+        event_date.trim().to_string()
+    };
+    Ok((date, text.to_string()))
+}
+
 impl Db {
     // ── People & Cross-Platform Identities ───────────────────────────────────
 
-    /// Row shape of one `people` row without identities; used by both the list and the
-    /// single-row read so the two can never drift.
     fn person_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonDto> {
         #[cfg(test)]
         crate::db::bench::bump_rows();
         let traits_json: String = row.get(5)?;
         let last_seen_raw: String = row.get(6)?;
-        let traits: Vec<String> = parse_json_or_default(&traits_json);
         Ok(PersonDto {
             id: row.get(0)?,
             name: row.get(1)?,
             nickname: row.get(2)?,
             relationship: row.get(3)?,
             summary: row.get(4)?,
-            traits,
+            traits: parse_json_or_default(&traits_json),
             identities: Vec::new(),
             last_seen_at: format_display_time(&last_seen_raw),
         })
     }
 
-    fn identity_from_row(
-        row: &rusqlite::Row<'_>,
-    ) -> rusqlite::Result<(String, PlatformIdentityDto)> {
+    fn identity_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(String, PlatformIdentityDto)> {
         #[cfg(test)]
         crate::db::bench::bump_rows();
         let ch_str: String = row.get(2)?;
         Ok((
-            row.get::<_, String>(1)?,
+            row.get(1)?,
             PlatformIdentityDto {
                 id: row.get(0)?,
                 channel: ChannelKind::from_db(&ch_str),
@@ -63,32 +113,29 @@ impl Db {
         ))
     }
 
-    pub(crate) fn list_people_conn(conn: &Connection) -> AppResult<Vec<PersonDto>> {
-        let mut id_stmt = conn.prepare(
-            "SELECT id, person_id, channel, handle, display_name
-             FROM person_identities
-             ORDER BY created_at ASC",
-        )?;
-        let id_rows = id_stmt.query_map([], Self::identity_from_row)?;
-
-        let mut ident_map: HashMap<String, Vec<PlatformIdentityDto>> = HashMap::new();
-        for row in id_rows {
-            let (pid, ident) = row?;
-            ident_map.entry(pid).or_default().push(ident);
+    fn load_identity_map(conn: &Connection) -> AppResult<HashMap<String, Vec<PlatformIdentityDto>>> {
+        let mut map: HashMap<String, Vec<PlatformIdentityDto>> = HashMap::new();
+        for (pid, ident) in query_vec(
+            conn,
+            &format!("{IDENTITY_SELECT} ORDER BY created_at ASC"),
+            [],
+            Self::identity_from_row,
+        )? {
+            map.entry(pid).or_default().push(ident);
         }
+        Ok(map)
+    }
 
-        let mut stmt = conn.prepare(
-            "SELECT id, name, nickname, relationship, summary, traits_json, last_seen_at
-             FROM people
-             ORDER BY last_seen_at DESC",
+    pub(crate) fn list_people_conn(conn: &Connection) -> AppResult<Vec<PersonDto>> {
+        let mut ident_map = Self::load_identity_map(conn)?;
+        let mut out = query_vec(
+            conn,
+            &format!("{PERSON_SELECT} ORDER BY last_seen_at DESC"),
+            [],
+            Self::person_from_row,
         )?;
-        let rows = stmt.query_map([], Self::person_from_row)?;
-
-        let mut out = Vec::new();
-        for item in rows {
-            let mut person = item?;
+        for person in &mut out {
             person.identities = ident_map.remove(&person.id).unwrap_or_default();
-            out.push(person);
         }
         Ok(out)
     }
@@ -109,40 +156,28 @@ impl Db {
 
         let (loaded_ver, idx) = self.with_conn(|conn| {
             let v = self.versions.people.load(Ordering::Acquire);
-            let mut id_stmt = conn.prepare_cached(
-                "SELECT id, person_id, channel, handle, display_name
-                 FROM person_identities
-                 ORDER BY created_at ASC",
-            )?;
-            let mut ident_map: HashMap<String, Vec<PlatformIdentityDto>> = HashMap::new();
-            for row in id_stmt.query_map([], Self::identity_from_row)? {
-                let (pid, ident) = row?;
-                ident_map.entry(pid).or_default().push(ident);
-            }
-
-            let mut stmt = conn.prepare_cached(
+            let mut ident_map = Self::load_identity_map(conn)?;
+            let mut people = query_vec(
+                conn,
                 "SELECT id, name, nickname, relationship, summary, traits_json
-                 FROM people
-                 ORDER BY last_seen_at DESC",
+                 FROM people ORDER BY last_seen_at DESC",
+                [],
+                |row| {
+                    let traits_json: String = row.get(5)?;
+                    Ok(PersonDto {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        nickname: row.get(2)?,
+                        relationship: row.get(3)?,
+                        summary: row.get(4)?,
+                        traits: parse_json_or_default(&traits_json),
+                        identities: Vec::new(),
+                        last_seen_at: String::new(),
+                    })
+                },
             )?;
-            let rows = stmt.query_map([], |row| {
-                let traits_json: String = row.get(5)?;
-                Ok(PersonDto {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    nickname: row.get(2)?,
-                    relationship: row.get(3)?,
-                    summary: row.get(4)?,
-                    traits: serde_json::from_str(&traits_json).unwrap_or_default(),
-                    identities: Vec::new(),
-                    last_seen_at: String::new(),
-                })
-            })?;
-            let mut people = Vec::new();
-            for item in rows {
-                let mut p = item?;
+            for p in &mut people {
                 p.identities = ident_map.remove(&p.id).unwrap_or_default();
-                people.push(p);
             }
             Ok((v, Arc::new(PeopleIndex::build(people))))
         })?;
@@ -155,37 +190,27 @@ impl Db {
         Ok(idx)
     }
 
-    /// Identities of one person, in the same `created_at` order the list read gives them.
-    fn list_person_identities_conn(
-        conn: &Connection,
-        person_id: &str,
-    ) -> AppResult<Vec<PlatformIdentityDto>> {
-        let mut stmt = conn.prepare(
-            "SELECT id, person_id, channel, handle, display_name
-             FROM person_identities
-             WHERE person_id = ?1
-             ORDER BY created_at ASC, rowid ASC",
-        )?;
-        let rows = stmt.query_map(params![person_id], Self::identity_from_row)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?.1);
-        }
-        Ok(out)
+    fn list_person_identities_conn(conn: &Connection, person_id: &str) -> AppResult<Vec<PlatformIdentityDto>> {
+        Ok(query_vec(
+            conn,
+            &format!("{IDENTITY_SELECT} WHERE person_id = ?1 ORDER BY created_at ASC, rowid ASC"),
+            params![person_id],
+            Self::identity_from_row,
+        )?
+        .into_iter()
+        .map(|(_, ident)| ident)
+        .collect())
     }
 
     /// One person by primary key: profile row plus that person's identities only.
     pub(crate) fn get_person_conn(conn: &Connection, id: &str) -> AppResult<Option<PersonDto>> {
-        let person = conn
-            .query_row(
-                "SELECT id, name, nickname, relationship, summary, traits_json, last_seen_at
-                 FROM people
-                 WHERE id = ?1",
-                params![id],
-                Self::person_from_row,
-            )
-            .optional()?;
-        let Some(mut person) = person else {
+        let Some(mut person) = query_opt(
+            conn,
+            &format!("{PERSON_SELECT} WHERE id = ?1"),
+            params![id],
+            Self::person_from_row,
+        )?
+        else {
             return Ok(None);
         };
         person.identities = Self::list_person_identities_conn(conn, id)?;
@@ -207,10 +232,10 @@ impl Db {
         while let Some(row) = rows.next()? {
             #[cfg(test)]
             crate::db::bench::bump_rows();
-            let name: String = row.get(0)?;
-            let nickname: Option<String> = row.get(1)?;
-            if name.trim().to_lowercase() == needle
-                || nickname.is_some_and(|n| n.trim().to_lowercase() == needle)
+            let n: String = row.get(0)?;
+            let nick: Option<String> = row.get(1)?;
+            if n.trim().to_lowercase() == needle
+                || nick.is_some_and(|v| v.trim().to_lowercase() == needle)
             {
                 return Ok(true);
             }
@@ -221,13 +246,14 @@ impl Db {
     /// Only platform accounts from user-message metadata establish local presence.
     pub(crate) fn memory_conversation_handles(&self, conversation_id: &str) -> AppResult<Vec<String>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            query_vec(
+                conn,
                 "SELECT DISTINCT trim(sender_handle) FROM messages
                  WHERE conversation_id = ?1 AND sender_role = 'user'
                    AND trim(sender_handle) <> ''",
-            )?;
-            let rows = stmt.query_map(params![conversation_id], |row| row.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+                params![conversation_id],
+                |row| row.get(0),
+            )
         })
     }
 
@@ -240,19 +266,18 @@ impl Db {
         channel: ChannelKind,
         handle: &str,
     ) -> AppResult<Option<PersonDto>> {
-        let mut stmt = conn.prepare(
+        let ids: Vec<String> = query_vec(
+            conn,
             "SELECT DISTINCT person_id FROM person_identities
              WHERE channel = ?1 AND lower(handle) = lower(?2) LIMIT 2",
+            params![channel.as_str(), handle.trim()],
+            |row| row.get(0),
         )?;
-        let mut rows = stmt.query(params![channel.as_str(), handle.trim()])?;
-        let Some(row) = rows.next()? else {
-            return Ok(None);
-        };
-        let id: String = row.get(0)?;
-        if rows.next()?.is_some() {
-            return Err(AppError::BadRequest("账号关联了多个档案，无法确认人物身份".into()));
+        match ids.as_slice() {
+            [] => Ok(None),
+            [id] => Self::get_person_conn(conn, id),
+            _ => Err(AppError::BadRequest("账号关联了多个档案，无法确认人物身份".into())),
         }
-        Self::get_person_conn(conn, &id)
     }
 
     pub fn find_person_by_identity(
@@ -273,21 +298,14 @@ impl Db {
     ) -> AppResult<PersonDto> {
         let id = format!("person-{}", Uuid::new_v4().simple());
         let now = now_iso();
-        let traits_json = serde_json::to_string(traits)?;
         let clean_nick = nickname.map(str::trim).filter(|s| !s.is_empty());
-        let clean_rel = if relationship.trim().is_empty() {
-            "新认识的朋友"
-        } else {
-            relationship.trim()
-        };
-
+        let clean_rel = if relationship.trim().is_empty() { "新认识的朋友" } else { relationship.trim() };
         conn.execute(
             "INSERT INTO people
              (id, name, nickname, relationship, summary, traits_json, last_seen_at, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7)",
-            params![id, name.trim(), clean_nick, clean_rel, summary.trim(), traits_json, now],
+            params![id, name.trim(), clean_nick, clean_rel, summary.trim(), serde_json::to_string(traits)?, now],
         )?;
-
         Self::get_person_conn(conn, &id)?
             .ok_or_else(|| AppError::Internal("创建人物档案失败".to_string()))
     }
@@ -300,9 +318,7 @@ impl Db {
         summary: &str,
         traits: &[String],
     ) -> AppResult<PersonDto> {
-        self.with_conn(|conn| {
-            Self::create_person_conn(conn, name, nickname, relationship, summary, traits)
-        })
+        self.with_conn(|conn| Self::create_person_conn(conn, name, nickname, relationship, summary, traits))
     }
 
     pub(crate) fn update_person_conn(
@@ -314,34 +330,18 @@ impl Db {
         summary: &str,
         traits: &[String],
     ) -> AppResult<PersonDto> {
-        let now = now_iso();
-        let traits_json = serde_json::to_string(traits)?;
         let clean_nick = nickname.map(str::trim).filter(|s| !s.is_empty());
-        let clean_rel = if relationship.trim().is_empty() {
-            "常驻群友"
-        } else {
-            relationship.trim()
-        };
-
+        let clean_rel = if relationship.trim().is_empty() { "常驻群友" } else { relationship.trim() };
         let changed = conn.execute(
             "UPDATE people
              SET name = ?2, nickname = ?3, relationship = ?4, summary = ?5,
                  traits_json = ?6, updated_at = ?7
              WHERE id = ?1",
-            params![
-                id,
-                name.trim(),
-                clean_nick,
-                clean_rel,
-                summary.trim(),
-                traits_json,
-                now
-            ],
+            params![id, name.trim(), clean_nick, clean_rel, summary.trim(), serde_json::to_string(traits)?, now_iso()],
         )?;
         if changed == 0 {
             return Err(AppError::NotFound("未找到该人物档案".to_string()));
         }
-
         Self::get_person_conn(conn, id)?
             .ok_or_else(|| AppError::NotFound("未找到该人物档案".to_string()))
     }
@@ -355,44 +355,35 @@ impl Db {
         summary: &str,
         traits: &[String],
     ) -> AppResult<PersonDto> {
-        self.with_conn(|conn| {
-            Self::update_person_conn(conn, id, name, nickname, relationship, summary, traits)
-        })
+        self.with_conn(|conn| Self::update_person_conn(conn, id, name, nickname, relationship, summary, traits))
     }
 
     pub(crate) fn touch_person_seen_conn(conn: &Connection, id: &str) -> AppResult<()> {
         let now = now_iso();
-        let mut stmt = conn.prepare_cached("UPDATE people SET last_seen_at = ?2 WHERE id = ?1")?;
-        stmt.execute(params![id, now])?;
+        conn.prepare_cached("UPDATE people SET last_seen_at = ?2 WHERE id = ?1")?
+            .execute(params![id, now])?;
         Ok(())
     }
 
     pub fn touch_person_seen(&self, id: &str) -> AppResult<()> {
-        if let Ok(guard) = self.cache.read()
+        let prev_same = if let Ok(guard) = self.cache.read()
             && let Some((last_id, at)) = &guard.last_touched_person
             && last_id == id
-            && at.elapsed() < std::time::Duration::from_secs(1)
         {
-            return Ok(());
-        }
-        // Keep the people index warm when touching the same speaker's timestamp; ordering changes
-        // only matter when a different person becomes most recent, and display resolution is 1 min.
-        let prev_same = self
-            .cache
-            .read()
-            .ok()
-            .and_then(|g| g.last_touched_person.as_ref().map(|(lid, _)| lid == id))
-            .unwrap_or(false);
+            if at.elapsed() < std::time::Duration::from_secs(1) {
+                return Ok(());
+            }
+            true
+        } else {
+            false
+        };
+        // Keep the people index warm when touching the same speaker's timestamp.
         if prev_same {
-            self.versions
-                .suppress_people_touch
-                .store(true, Ordering::Relaxed);
+            self.versions.suppress_people_touch.store(true, Ordering::Relaxed);
         }
         let res = self.with_conn(|conn| Self::touch_person_seen_conn(conn, id));
         if prev_same {
-            self.versions
-                .suppress_people_touch
-                .store(false, Ordering::Relaxed);
+            self.versions.suppress_people_touch.store(false, Ordering::Relaxed);
         }
         if res.is_ok()
             && let Ok(mut guard) = self.cache.write()
@@ -403,13 +394,7 @@ impl Db {
     }
 
     pub fn delete_person(&self, id: &str) -> AppResult<()> {
-        self.with_conn(|conn| {
-            let changed = conn.execute("DELETE FROM people WHERE id = ?1", params![id])?;
-            if changed == 0 {
-                return Err(AppError::NotFound("未找到该人物档案".to_string()));
-            }
-            Ok(())
-        })
+        self.with_conn(|conn| delete_by_id(conn, "DELETE FROM people WHERE id = ?1", params![id], "未找到该人物档案"))
     }
 
     pub(crate) fn link_person_identity_conn(
@@ -426,15 +411,12 @@ impl Db {
         if clean_handle.is_empty() {
             return Err(AppError::BadRequest("请填写平台账号或 ID".to_string()));
         }
-        let id = format!("ident-{}", Uuid::new_v4().simple());
-        let now = now_iso();
-        // Re-assign identity cleanly if it already existed on another person
         conn.execute(
             "INSERT INTO person_identities (id, person_id, channel, handle, display_name, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(channel, handle) DO UPDATE
              SET person_id = excluded.person_id, display_name = excluded.display_name",
-            params![id, person_id, channel.as_str(), clean_handle, display_name.trim(), now],
+            params![format!("ident-{}", Uuid::new_v4().simple()), person_id, channel.as_str(), clean_handle, display_name.trim(), now_iso()],
         )?;
         Self::get_person_conn(conn, person_id)?
             .ok_or_else(|| AppError::NotFound("未找到该人物档案".to_string()))
@@ -447,14 +429,10 @@ impl Db {
         handle: &str,
         display_name: &str,
     ) -> AppResult<PersonDto> {
-        self.with_conn(|conn| {
-            Self::link_person_identity_conn(conn, person_id, channel, handle, display_name)
-        })
+        self.with_conn(|conn| Self::link_person_identity_conn(conn, person_id, channel, handle, display_name))
     }
 
-    /// Keep the target profile, fold the source into it, then delete the source — all in one
-    /// transaction so profile updates, identities, event memories and timestamps never diverge.
-    /// Conflicting profile fields stay visible with their source name instead of being overwritten.
+    /// Fold `source_id` into `target_id` and delete `source_id` in one transaction.
     pub fn merge_people(&self, target_id: &str, source_id: &str) -> AppResult<PersonDto> {
         if target_id == source_id {
             return Err(AppError::BadRequest("不能把人物档案和自己合并".to_string()));
@@ -462,66 +440,33 @@ impl Db {
 
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
-
             let target = Self::get_person_conn(&tx, target_id)?
                 .ok_or_else(|| AppError::NotFound("未找到目标人物档案".to_string()))?;
             let source = Self::get_person_conn(&tx, source_id)?
                 .ok_or_else(|| AppError::NotFound("未找到来源人物档案".to_string()))?;
 
-            let mut traits = target.traits.clone();
-            for trait_item in &source.traits {
-                let clean = trait_item.trim();
-                if !clean.is_empty()
-                    && !traits
-                        .iter()
-                        .any(|existing| existing.eq_ignore_ascii_case(clean))
-                {
-                    traits.push(clean.to_string());
-                }
-            }
-            if traits.len() > 10 {
-                let extra = traits.len() - 10;
-                traits.drain(0..extra);
-            }
-
+            let traits = merge_traits(&target.traits, &source.traits, true);
             let nickname = match (target.nickname.as_deref(), source.nickname.as_deref()) {
-                (Some(current), Some(other)) if !current.eq_ignore_ascii_case(other) => {
-                    Some(format!("{current} / {other}"))
-                }
-                (Some(current), _) => Some(current.to_string()),
-                (None, other) => other.map(ToString::to_string),
+                (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b) => Some(format!("{a} / {b}")),
+                (Some(a), _) => Some(a.to_string()),
+                (None, b) => b.map(ToString::to_string),
             };
-            let relationship = if target
-                .relationship
-                .trim()
-                .eq_ignore_ascii_case(source.relationship.trim())
-                || source.relationship.trim().is_empty()
-            {
+            let (t_rel, s_rel) = (target.relationship.trim(), source.relationship.trim());
+            let relationship = if t_rel.eq_ignore_ascii_case(s_rel) || s_rel.is_empty() {
                 target.relationship.clone()
-            } else if target.relationship.trim().is_empty() {
+            } else if t_rel.is_empty() {
                 source.relationship.clone()
             } else {
-                format!(
-                    "{}；{}：{}",
-                    target.relationship, source.name, source.relationship
-                )
+                format!("{}；{}：{}", target.relationship, source.name, source.relationship)
             };
 
             let mut summary_parts = Vec::new();
-            if !target.summary.trim().is_empty() {
-                summary_parts.push(target.summary.trim().to_string());
+            let (t_sum, s_sum) = (target.summary.trim(), source.summary.trim());
+            if !t_sum.is_empty() {
+                summary_parts.push(t_sum.to_string());
             }
-            if !source.summary.trim().is_empty()
-                && !source
-                    .summary
-                    .trim()
-                    .eq_ignore_ascii_case(target.summary.trim())
-            {
-                summary_parts.push(format!(
-                    "来自「{}」：{}",
-                    source.name,
-                    source.summary.trim()
-                ));
+            if !s_sum.is_empty() && !s_sum.eq_ignore_ascii_case(t_sum) {
+                summary_parts.push(format!("来自「{}」：{s_sum}", source.name));
             }
             if !target.name.trim().eq_ignore_ascii_case(source.name.trim()) {
                 summary_parts.push(format!(
@@ -530,15 +475,12 @@ impl Db {
                 ));
             }
             let summary = summary_parts.join("\n");
-            let traits_json = serde_json::to_string(&traits)?;
-            let now = now_iso();
             let source_seen: String = tx.query_row(
                 "SELECT last_seen_at FROM people WHERE id = ?1",
                 params![source_id],
                 |row| row.get(0),
             )?;
 
-            // 1. Fold profile fields into the target, keeping the most recent seen time.
             let changed = tx.execute(
                 "UPDATE people
                  SET name = ?2, nickname = ?3, relationship = ?4, summary = ?5,
@@ -546,38 +488,17 @@ impl Db {
                      last_seen_at = CASE WHEN last_seen_at > ?8 THEN last_seen_at ELSE ?8 END
                  WHERE id = ?1",
                 params![
-                    target_id,
-                    target.name.trim(),
-                    nickname.as_deref().map(str::trim),
-                    relationship.trim(),
-                    summary.trim(),
-                    traits_json,
-                    now,
-                    source_seen
+                    target_id, target.name.trim(), nickname.as_deref().map(str::trim),
+                    relationship.trim(), summary.trim(), serde_json::to_string(&traits)?,
+                    now_iso(), source_seen
                 ],
             )?;
             if changed == 0 {
                 return Err(AppError::NotFound("未找到目标人物档案".to_string()));
             }
-
-            // 2. Re-home identities before the source row disappears.
-            tx.execute(
-                "UPDATE person_identities SET person_id = ?1 WHERE person_id = ?2",
-                params![target_id, source_id],
-            )?;
-
-            // 3. Re-home every event memory intact. Identical texts from different sources are
-            //    separate rows and both are kept; nothing is deduplicated or dropped here.
-            tx.execute(
-                "UPDATE person_memories SET person_id = ?1 WHERE person_id = ?2",
-                params![target_id, source_id],
-            )?;
-
-            // 4. Delete the source profile last; any failure above rolls everything back.
-            let deleted = tx.execute("DELETE FROM people WHERE id = ?1", params![source_id])?;
-            if deleted == 0 {
-                return Err(AppError::NotFound("未找到来源人物档案".to_string()));
-            }
+            tx.execute("UPDATE person_identities SET person_id = ?1 WHERE person_id = ?2", params![target_id, source_id])?;
+            tx.execute("UPDATE person_memories SET person_id = ?1 WHERE person_id = ?2", params![target_id, source_id])?;
+            delete_by_id(&tx, "DELETE FROM people WHERE id = ?1", params![source_id], "未找到来源人物档案")?;
 
             let merged = Self::get_person_conn(&tx, target_id)?
                 .ok_or_else(|| AppError::Internal("合并后读取目标人物档案失败".to_string()))?;
@@ -586,42 +507,17 @@ impl Db {
         })
     }
 
-    pub fn unlink_person_identity(
-        &self,
-        person_id: &str,
-        identity_id: &str,
-    ) -> AppResult<PersonDto> {
+    pub fn unlink_person_identity(&self, person_id: &str, identity_id: &str) -> AppResult<PersonDto> {
         self.with_conn(|conn| {
-            let changed = conn.execute(
+            delete_by_id(
+                conn,
                 "DELETE FROM person_identities WHERE id = ?1 AND person_id = ?2",
                 params![identity_id, person_id],
-            )?;
-            if changed == 0 {
-                return Err(AppError::NotFound("未找到该身份关联".to_string()));
-            }
-            Ok(())
+                "未找到该身份关联",
+            )
         })?;
         self.get_person(person_id)?
             .ok_or_else(|| AppError::NotFound("未找到该人物档案".to_string()))
-    }
-
-    pub(crate) fn list_person_memories_conn(
-        conn: &Connection,
-        person_id: &str,
-    ) -> AppResult<Vec<PersonMemoryDto>> {
-        query_vec(
-            conn,
-            "SELECT id, person_id, event_date, event_text, source_label, conversation_id, created_at
-             FROM person_memories
-             WHERE person_id = ?1
-             ORDER BY event_date ASC, created_at ASC",
-            params![person_id],
-            Self::person_memory_from_row,
-        )
-    }
-
-    pub fn list_person_memories(&self, person_id: &str) -> AppResult<Vec<PersonMemoryDto>> {
-        self.with_conn(|conn| Self::list_person_memories_conn(conn, person_id))
     }
 
     fn person_memory_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonMemoryDto> {
@@ -638,6 +534,19 @@ impl Db {
         })
     }
 
+    pub(crate) fn list_person_memories_conn(conn: &Connection, person_id: &str) -> AppResult<Vec<PersonMemoryDto>> {
+        query_vec(
+            conn,
+            &format!("SELECT {PERSON_MEMORY_COLS} FROM person_memories WHERE person_id = ?1 ORDER BY event_date ASC, created_at ASC"),
+            params![person_id],
+            Self::person_memory_from_row,
+        )
+    }
+
+    pub fn list_person_memories(&self, person_id: &str) -> AppResult<Vec<PersonMemoryDto>> {
+        self.with_conn(|conn| Self::list_person_memories_conn(conn, person_id))
+    }
+
     pub(crate) fn list_recent_person_memories_conn(
         conn: &Connection,
         person_id: &str,
@@ -645,21 +554,13 @@ impl Db {
     ) -> AppResult<Vec<PersonMemoryDto>> {
         query_vec(
             conn,
-            "SELECT id, person_id, event_date, event_text, source_label, conversation_id, created_at
-             FROM person_memories
-             WHERE person_id = ?1
-             ORDER BY event_date DESC, created_at DESC
-             LIMIT ?2",
+            &format!("SELECT {PERSON_MEMORY_COLS} FROM person_memories WHERE person_id = ?1 ORDER BY event_date DESC, created_at DESC LIMIT ?2"),
             params![person_id, limit as i64],
             Self::person_memory_from_row,
         )
     }
 
-    pub fn list_recent_person_memories(
-        &self,
-        person_id: &str,
-        limit: usize,
-    ) -> AppResult<Vec<PersonMemoryDto>> {
+    pub fn list_recent_person_memories(&self, person_id: &str, limit: usize) -> AppResult<Vec<PersonMemoryDto>> {
         self.with_conn(|conn| Self::list_recent_person_memories_conn(conn, person_id, limit))
     }
 
@@ -671,38 +572,29 @@ impl Db {
         source_label: Option<&str>,
         conversation_id: Option<&str>,
     ) -> AppResult<PersonMemoryDto> {
-        let text = event_text.trim();
-        if text.is_empty() {
-            return Err(AppError::BadRequest("请填写人物记忆".to_string()));
-        }
-        let person_exists: bool = conn.query_row(
+        let (date, text) = normalize_event_fields(event_date, event_text)?;
+        let person_exists: i64 = conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM people WHERE id = ?1)",
             params![person_id],
-            |row| row.get::<_, i64>(0),
-        )? != 0;
-        if !person_exists {
+            |row| row.get(0),
+        )?;
+        if person_exists == 0 {
             return Err(AppError::NotFound("未找到该人物档案".to_string()));
         }
-        let date = if event_date.trim().is_empty() {
-            now_iso().chars().take(10).collect()
-        } else {
-            event_date.trim().to_string()
-        };
-        let id = Uuid::new_v4().to_string();
-        let now = now_iso();
         conn.query_row(
-            "INSERT INTO person_memories
-             (id, person_id, event_date, event_text, source_label, conversation_id, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             RETURNING id, person_id, event_date, event_text, source_label, conversation_id, created_at",
+            &format!(
+                "INSERT INTO person_memories ({PERSON_MEMORY_COLS})
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 RETURNING {PERSON_MEMORY_COLS}"
+            ),
             params![
-                id,
+                Uuid::new_v4().to_string(),
                 person_id,
                 date,
                 text,
                 source_label.map(str::trim).filter(|v| !v.is_empty()),
                 conversation_id.map(str::trim).filter(|v| !v.is_empty()),
-                now
+                now_iso()
             ],
             Self::person_memory_from_row,
         )
@@ -717,16 +609,7 @@ impl Db {
         source_label: Option<&str>,
         conversation_id: Option<&str>,
     ) -> AppResult<PersonMemoryDto> {
-        self.with_conn(|conn| {
-            Self::append_person_memory_conn(
-                conn,
-                person_id,
-                event_date,
-                event_text,
-                source_label,
-                conversation_id,
-            )
-        })
+        self.with_conn(|conn| Self::append_person_memory_conn(conn, person_id, event_date, event_text, source_label, conversation_id))
     }
 
     pub fn update_person_memory(
@@ -736,22 +619,14 @@ impl Db {
         event_date: &str,
         event_text: &str,
     ) -> AppResult<PersonMemoryDto> {
-        let text = event_text.trim();
-        if text.is_empty() {
-            return Err(AppError::BadRequest("请填写人物记忆".to_string()));
-        }
-        let date = if event_date.trim().is_empty() {
-            now_iso().chars().take(10).collect()
-        } else {
-            event_date.trim().to_string()
-        };
+        let (date, text) = normalize_event_fields(event_date, event_text)?;
         self.with_conn(|conn| {
             conn.query_row(
-                "UPDATE person_memories
-                 SET event_date = ?3, event_text = ?4
-                 WHERE id = ?1 AND person_id = ?2
-                 RETURNING id, person_id, event_date, event_text, source_label,
-                           conversation_id, created_at",
+                &format!(
+                    "UPDATE person_memories SET event_date = ?3, event_text = ?4
+                     WHERE id = ?1 AND person_id = ?2
+                     RETURNING {PERSON_MEMORY_COLS}"
+                ),
                 params![memory_id, person_id, date, text],
                 Self::person_memory_from_row,
             )
@@ -760,18 +635,14 @@ impl Db {
         })
     }
 
-    /// Removes one timeline entry for good. The same ownership clause keeps another person's
-    /// memory out of reach, and the deleted row leaves every retrieval path behind it.
     pub fn delete_person_memory(&self, person_id: &str, memory_id: &str) -> AppResult<()> {
         self.with_conn(|conn| {
-            let changed = conn.execute(
+            delete_by_id(
+                conn,
                 "DELETE FROM person_memories WHERE id = ?1 AND person_id = ?2",
                 params![memory_id, person_id],
-            )?;
-            if changed == 0 {
-                return Err(AppError::NotFound("未找到该人物记忆".to_string()));
-            }
-            Ok(())
+                "未找到该人物记忆",
+            )
         })
     }
 
@@ -788,36 +659,10 @@ impl Db {
         identity: Option<(ChannelKind, &str, &str)>,
     ) -> AppResult<(PersonDto, DigestWrite)> {
         if let Some(prev) = existing {
-            let mut merged_traits = prev.traits.clone();
-            for t in new_traits {
-                let clean = t.trim();
-                if !clean.is_empty()
-                    && !merged_traits
-                        .iter()
-                        .any(|existing_t| existing_t.eq_ignore_ascii_case(clean))
-                {
-                    merged_traits.push(clean.to_string());
-                }
-            }
-            // Keep trait list crisp and bounded
-            if merged_traits.len() > 10 && merged_traits.len() > prev.traits.len() {
-                let drain_count = merged_traits.len() - 10;
-                merged_traits.drain(0..drain_count);
-            }
-
-            let final_nick = nickname
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or(prev.nickname.as_deref());
-            let final_rel = relationship
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&prev.relationship);
-            let final_summary = summary
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&prev.summary);
-
+            let merged_traits = merge_traits(&prev.traits, new_traits, false);
+            let final_nick = nickname.map(str::trim).filter(|s| !s.is_empty()).or(prev.nickname.as_deref());
+            let final_rel = relationship.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&prev.relationship);
+            let final_summary = summary.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&prev.summary);
             if final_nick == prev.nickname.as_deref()
                 && final_rel == prev.relationship
                 && final_summary == prev.summary
@@ -825,24 +670,11 @@ impl Db {
             {
                 return Ok((prev, DigestWrite::Skipped));
             }
-            let person = Self::update_person_conn(
-                conn,
-                &prev.id,
-                &prev.name,
-                final_nick,
-                final_rel,
-                final_summary,
-                &merged_traits,
-            )?;
+            let person = Self::update_person_conn(conn, &prev.id, &prev.name, final_nick, final_rel, final_summary, &merged_traits)?;
             Self::touch_person_seen_conn(conn, &prev.id)?;
             Ok((person, DigestWrite::Updated))
         } else {
-            let clean_traits: Vec<String> = new_traits
-                .iter()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .take(10)
-                .collect();
+            let clean_traits: Vec<String> = new_traits.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).take(10).collect();
             let mut person = Self::create_person_conn(
                 conn,
                 name,
@@ -852,8 +684,7 @@ impl Db {
                 &clean_traits,
             )?;
             if let Some((ch, handle, display_name)) = identity {
-                person =
-                    Self::link_person_identity_conn(conn, &person.id, ch, handle, display_name)?;
+                person = Self::link_person_identity_conn(conn, &person.id, ch, handle, display_name)?;
             }
             Ok((person, DigestWrite::Created))
         }
@@ -878,16 +709,7 @@ impl Db {
                 }
                 None => None,
             };
-            let (person, _) = Self::save_digest_person_conn(
-                &tx,
-                existing,
-                name,
-                nickname,
-                relationship,
-                summary,
-                new_traits,
-                identity,
-            )?;
+            let (person, _) = Self::save_digest_person_conn(&tx, existing, name, nickname, relationship, summary, new_traits, identity)?;
             tx.commit()?;
             Ok(person)
         })
@@ -896,22 +718,14 @@ impl Db {
     // ── Group Lore ───────────────────────────────────────────────────────────
 
     pub(crate) fn conversation_exists_conn(conn: &Connection, id: &str) -> AppResult<bool> {
-        let exists: i64 = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)",
-            params![id],
-            |r| r.get(0),
-        )?;
+        let exists: i64 = conn.query_row("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)", params![id], |r| r.get(0))?;
         Ok(exists != 0)
     }
 
     fn source_missing_conn(conn: &Connection, conversation_id: Option<&str>) -> AppResult<bool> {
-        match conversation_id {
-            Some(id) => Ok(!Self::conversation_exists_conn(conn, id).unwrap_or(false)),
-            None => Ok(false),
-        }
+        Ok(conversation_id.is_some_and(|id| !Self::conversation_exists_conn(conn, id).unwrap_or(false)))
     }
 
-    /// One `group_lore` row in the DTO shape both the list and the single-row read return.
     fn lore_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<GroupLoreDto> {
         #[cfg(test)]
         crate::db::bench::bump_rows();
@@ -945,17 +759,7 @@ impl Db {
     pub(crate) fn list_lore_conn(conn: &Connection) -> AppResult<Vec<GroupLoreDto>> {
         query_vec(
             conn,
-            &format!(
-                "SELECT id, group_name, channel, conversation_id,
-                       CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
-                           SELECT 1 FROM conversations c WHERE c.id = l.conversation_id
-                       ) THEN 1 ELSE 0 END,
-                       phrase, meaning, origin, updated_at
-                 FROM group_lore l
-                 WHERE NOT l.private_source AND NOT {}
-                 ORDER BY updated_at DESC",
-                Self::PRIVATE_LORE_SOURCE,
-            ),
+            &format!("{LORE_SELECT} WHERE NOT l.private_source AND NOT {} ORDER BY updated_at DESC", Self::PRIVATE_LORE_SOURCE),
             [],
             Self::lore_from_row,
         )
@@ -977,44 +781,40 @@ impl Db {
 
         let (loaded_ver, idx) = self.with_conn(|conn| {
             let v = self.versions.lore.load(Ordering::Acquire);
-            let sql = format!(
-                "SELECT id, group_name, channel, conversation_id,
-                        phrase, meaning, origin
-                 FROM group_lore l
-                 WHERE NOT l.private_source AND NOT {}
-                 ORDER BY updated_at DESC",
-                Self::PRIVATE_LORE_SOURCE,
-            );
-            let mut stmt = conn.prepare_cached(&sql)?;
-            let rows = stmt.query_map([], |row| {
-                let group_name: String = row.get(1)?;
-                let ch_str: String = row.get(2)?;
-                let phrase: String = row.get(4)?;
-                let meaning: String = row.get(5)?;
-                let phrase_lower = phrase.trim().to_lowercase();
-                let search_text_lower = format!("{phrase} {meaning}").to_lowercase();
-                let group_name_lower = group_name.trim().to_lowercase();
-                Ok(IndexedLore {
-                    dto: GroupLoreDto {
-                        id: row.get(0)?,
-                        group_name,
-                        channel: ChannelKind::from_db(&ch_str),
-                        conversation_id: row.get(3)?,
-                        source_missing: false,
-                        phrase,
-                        meaning,
-                        origin: row.get(6)?,
-                        updated_at: String::new(),
-                    },
-                    phrase_lower,
-                    search_text_lower,
-                    group_name_lower,
-                })
-            })?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
+            let out = query_vec(
+                conn,
+                &format!(
+                    "SELECT id, group_name, channel, conversation_id, phrase, meaning, origin
+                     FROM group_lore l
+                     WHERE NOT l.private_source AND NOT {}
+                     ORDER BY updated_at DESC",
+                    Self::PRIVATE_LORE_SOURCE,
+                ),
+                [],
+                |row| {
+                    let (group_name, ch_str, phrase, meaning): (String, String, String, String) =
+                        (row.get(1)?, row.get(2)?, row.get(4)?, row.get(5)?);
+                    let phrase_lower = phrase.trim().to_lowercase();
+                    let search_text_lower = format!("{phrase} {meaning}").to_lowercase();
+                    let group_name_lower = group_name.trim().to_lowercase();
+                    Ok(IndexedLore {
+                        dto: GroupLoreDto {
+                            id: row.get(0)?,
+                            group_name,
+                            channel: ChannelKind::from_db(&ch_str),
+                            conversation_id: row.get(3)?,
+                            source_missing: false,
+                            phrase,
+                            meaning,
+                            origin: row.get(6)?,
+                            updated_at: String::new(),
+                        },
+                        phrase_lower,
+                        search_text_lower,
+                        group_name_lower,
+                    })
+                },
+            )?;
             Ok((v, Arc::new(LoreIndex::build(out))))
         })?;
 
@@ -1026,22 +826,8 @@ impl Db {
         Ok(idx)
     }
 
-    /// One lore row by primary key: the edit path's source lookup reads that row instead of
-    /// building every lore DTO in the table.
     pub(crate) fn get_lore_conn(conn: &Connection, id: &str) -> AppResult<Option<GroupLoreDto>> {
-        conn.query_row(
-            "SELECT id, group_name, channel, conversation_id,
-                    CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM conversations c WHERE c.id = group_lore.conversation_id
-                    ) THEN 1 ELSE 0 END,
-                    phrase, meaning, origin, updated_at
-             FROM group_lore
-             WHERE id = ?1",
-            params![id],
-            Self::lore_from_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        query_opt(conn, &format!("{LORE_SELECT} WHERE l.id = ?1"), params![id], Self::lore_from_row)
     }
 
     pub fn get_lore(&self, id: &str) -> AppResult<Option<GroupLoreDto>> {
@@ -1055,10 +841,7 @@ impl Db {
         group_name: &str,
     ) -> AppResult<()> {
         let is_private: bool = conn.query_row(
-            &format!(
-                "SELECT {} FROM (SELECT ?1 AS conversation_id, ?2 AS channel, ?3 AS group_name) l",
-                Self::PRIVATE_LORE_SOURCE,
-            ),
+            &format!("SELECT {} FROM (SELECT ?1 AS conversation_id, ?2 AS channel, ?3 AS group_name) l", Self::PRIVATE_LORE_SOURCE),
             params![conversation_id, channel.as_str(), group_name],
             |row| row.get(0),
         )?;
@@ -1080,16 +863,13 @@ impl Db {
     ) -> AppResult<GroupLoreDto> {
         let conversation_id = conversation_id.map(str::trim).filter(|id| !id.is_empty());
         Self::reject_private_lore_conn(conn, conversation_id, channel, group_name)?;
-        let id = format!("lore-{}", Uuid::new_v4().simple());
-        let now = now_iso();
+        let (id, now) = (format!("lore-{}", Uuid::new_v4().simple()), now_iso());
         let clean_origin = origin.map(str::trim).filter(|s| !s.is_empty());
-
         conn.execute(
             "INSERT INTO group_lore (id, group_name, channel, phrase, meaning, origin, created_at, updated_at, conversation_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
             params![id, group_name.trim(), channel.as_str(), phrase.trim(), meaning.trim(), clean_origin, now, conversation_id],
         )?;
-
         Ok(GroupLoreDto {
             id,
             group_name: group_name.trim().to_string(),
@@ -1112,17 +892,7 @@ impl Db {
         origin: Option<&str>,
         conversation_id: Option<&str>,
     ) -> AppResult<GroupLoreDto> {
-        self.with_conn(|conn| {
-            Self::create_lore_conn(
-                conn,
-                group_name,
-                channel,
-                phrase,
-                meaning,
-                origin,
-                conversation_id,
-            )
-        })
+        self.with_conn(|conn| Self::create_lore_conn(conn, group_name, channel, phrase, meaning, origin, conversation_id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1139,10 +909,7 @@ impl Db {
         let conversation_id = conversation_id.map(str::trim).filter(|id| !id.is_empty());
         Self::reject_private_lore_conn(conn, conversation_id, channel, group_name)?;
         let was_private: bool = conn.query_row(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM group_lore l WHERE id = ?1 AND (private_source OR {}))",
-                Self::PRIVATE_LORE_SOURCE,
-            ),
+            &format!("SELECT EXISTS (SELECT 1 FROM group_lore l WHERE id = ?1 AND (private_source OR {}))", Self::PRIVATE_LORE_SOURCE),
             [id],
             |row| row.get(0),
         )?;
@@ -1151,7 +918,6 @@ impl Db {
         }
         let now = now_iso();
         let clean_origin = origin.map(str::trim).filter(|s| !s.is_empty());
-
         let changed = conn.execute(
             "UPDATE group_lore
              SET group_name = ?2, channel = ?3, phrase = ?4, meaning = ?5, origin = ?6, updated_at = ?7, conversation_id = ?8
@@ -1161,7 +927,6 @@ impl Db {
         if changed == 0 {
             return Err(AppError::NotFound("未找到该群梗".to_string()));
         }
-
         Ok(GroupLoreDto {
             id: id.to_string(),
             group_name: group_name.trim().to_string(),
@@ -1186,28 +951,11 @@ impl Db {
         origin: Option<&str>,
         conversation_id: Option<&str>,
     ) -> AppResult<GroupLoreDto> {
-        self.with_conn(|conn| {
-            Self::update_lore_conn(
-                conn,
-                id,
-                group_name,
-                channel,
-                phrase,
-                meaning,
-                origin,
-                conversation_id,
-            )
-        })
+        self.with_conn(|conn| Self::update_lore_conn(conn, id, group_name, channel, phrase, meaning, origin, conversation_id))
     }
 
     pub fn delete_lore(&self, id: &str) -> AppResult<()> {
-        self.with_conn(|conn| {
-            let changed = conn.execute("DELETE FROM group_lore WHERE id = ?1", params![id])?;
-            if changed == 0 {
-                return Err(AppError::NotFound("未找到该群梗".to_string()));
-            }
-            Ok(())
-        })
+        self.with_conn(|conn| delete_by_id(conn, "DELETE FROM group_lore WHERE id = ?1", params![id], "未找到该群梗"))
     }
 
     pub(crate) fn has_unique_memory_scope_title(
@@ -1224,22 +972,16 @@ impl Db {
             && guard.scope_titles.0 == ver
             && let Some(map) = &guard.scope_titles.1
         {
-            return Ok(map
-                .get(&(channel, title_lower.to_string()))
-                .and_then(Option::as_deref)
-                == Some(conversation_id));
+            return Ok(map.get(&(channel, title_lower.to_string())).and_then(Option::as_deref) == Some(conversation_id));
         }
 
         let (loaded_ver, map) = self.with_conn(|conn| {
             let v = self.versions.conversations.load(Ordering::Acquire);
-            let mut stmt =
-                conn.prepare_cached("SELECT id, channel, title FROM conversations")?;
-            let mut rows = stmt.query([])?;
             let mut map: HashMap<(ChannelKind, String), Option<String>> = HashMap::new();
-            while let Some(row) = rows.next()? {
-                let id: String = row.get(0)?;
-                let ch = ChannelKind::from_db(&row.get::<_, String>(1)?);
-                let title = row.get::<_, String>(2)?.trim().to_lowercase();
+            for (id, ch, title) in query_vec(conn, "SELECT id, channel, title FROM conversations", [], |r| {
+                Ok((r.get::<_, String>(0)?, ChannelKind::from_db(&r.get::<_, String>(1)?), r.get::<_, String>(2)?))
+            })? {
+                let title = title.trim().to_lowercase();
                 if title.is_empty() {
                     continue;
                 }
@@ -1250,10 +992,7 @@ impl Db {
             }
             Ok((v, map))
         })?;
-        let out = map
-            .get(&(channel, title_lower.to_string()))
-            .and_then(Option::as_deref)
-            == Some(conversation_id);
+        let out = map.get(&(channel, title_lower.to_string())).and_then(Option::as_deref) == Some(conversation_id);
         if let Ok(mut guard) = self.cache.write()
             && self.versions.conversations.load(Ordering::Acquire) == loaded_ver
         {
@@ -1271,24 +1010,18 @@ impl Db {
         origin: Option<&str>,
         conversation_id: &str,
     ) -> AppResult<(GroupLoreDto, DigestWrite)> {
-        let current_title: String = conn
-            .query_row(
-                "SELECT title FROM conversations WHERE id = ?1 AND channel = ?2 AND is_group = 1",
-                params![conversation_id, channel.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| AppError::BadRequest("群梗必须来自现有群聊".into()))?;
-        let group_name = if current_title.trim().is_empty() {
-            group_name
-        } else {
-            &current_title
-        };
+        let current_title: String = query_opt(
+            conn,
+            "SELECT title FROM conversations WHERE id = ?1 AND channel = ?2 AND is_group = 1",
+            params![conversation_id, channel.as_str()],
+            |row| row.get(0),
+        )?
+        .ok_or_else(|| AppError::BadRequest("群梗必须来自现有群聊".into()))?;
+        let group_name = if current_title.trim().is_empty() { group_name } else { &current_title };
         let needle_phrase = memory_dedupe_key(phrase);
         let existing: Option<String> = {
             let mut stmt = conn.prepare(
-                "SELECT id, phrase
-                 FROM group_lore
+                "SELECT id, phrase FROM group_lore
                  WHERE conversation_id = ?1 AND NOT private_source
                  ORDER BY updated_at DESC",
             )?;
@@ -1297,8 +1030,7 @@ impl Db {
             while let Some(row) = rows.next()? {
                 #[cfg(test)]
                 crate::db::bench::bump_rows();
-                let candidate_phrase: String = row.get(1)?;
-                if memory_dedupe_key(&candidate_phrase) == needle_phrase {
+                if memory_dedupe_key(&row.get::<_, String>(1)?) == needle_phrase {
                     found = Some(row.get(0)?);
                     break;
                 }
@@ -1317,28 +1049,11 @@ impl Db {
             {
                 return Ok((prev, DigestWrite::Skipped));
             }
-            let saved = Self::update_lore_conn(
-                conn,
-                &id,
-                group_name,
-                channel,
-                phrase,
-                meaning,
-                origin,
-                Some(conversation_id),
-            )?;
-            return Ok((saved, DigestWrite::Updated));
+            return Self::update_lore_conn(conn, &id, group_name, channel, phrase, meaning, origin, Some(conversation_id))
+                .map(|saved| (saved, DigestWrite::Updated));
         }
-        Self::create_lore_conn(
-            conn,
-            group_name,
-            channel,
-            phrase,
-            meaning,
-            origin,
-            Some(conversation_id),
-        )
-        .map(|saved| (saved, DigestWrite::Created))
+        Self::create_lore_conn(conn, group_name, channel, phrase, meaning, origin, Some(conversation_id))
+            .map(|saved| (saved, DigestWrite::Created))
     }
 
     pub fn upsert_lore_from_digest(
@@ -1351,50 +1066,25 @@ impl Db {
         conversation_id: &str,
     ) -> AppResult<GroupLoreDto> {
         self.with_conn(|conn| {
-            Self::upsert_lore_from_digest_conn(
-                conn,
-                group_name,
-                channel,
-                phrase,
-                meaning,
-                origin,
-                conversation_id,
-            )
-            .map(|(lore, _)| lore)
+            Self::upsert_lore_from_digest_conn(conn, group_name, channel, phrase, meaning, origin, conversation_id)
+                .map(|(lore, _)| lore)
         })
     }
 
     // ── Topic Episodes ───────────────────────────────────────────────────────
 
-    pub(crate) fn refresh_stale_episodes_conn(
-        conn: &Connection,
-        now: DateTime<Utc>,
-    ) -> AppResult<usize> {
+    pub(crate) fn refresh_stale_episodes_conn(conn: &Connection, now: DateTime<Utc>) -> AppResult<usize> {
         let cutoff = now - Duration::days(crate::types::EPISODE_STALE_AFTER_DAYS);
         Ok(conn.execute(
-            "UPDATE episodes
-             SET status = 'stale'
-             WHERE status = 'open'
-               AND datetime(updated_at) < datetime(?1)",
+            "UPDATE episodes SET status = 'stale'
+             WHERE status = 'open' AND datetime(updated_at) < datetime(?1)",
             params![cutoff.to_rfc3339()],
         )?)
     }
 
     pub(crate) fn list_episodes_conn(conn: &Connection) -> AppResult<Vec<EpisodeDto>> {
         Self::refresh_stale_episodes_conn(conn, Utc::now())?;
-        query_vec(
-            conn,
-            "SELECT id, title, scope_label, channel, conversation_id,
-                   CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
-                       SELECT 1 FROM conversations c WHERE c.id = episodes.conversation_id
-                   ) THEN 1 ELSE 0 END,
-                   status, summary, updated_at
-             FROM episodes
-             ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END,
-                      updated_at DESC",
-            [],
-            Self::episode_from_row,
-        )
+        query_vec(conn, &format!("{EPISODE_SELECT} {EPISODE_ORDER}"), [], Self::episode_from_row)
     }
 
     pub fn list_episodes(&self) -> AppResult<Vec<EpisodeDto>> {
@@ -1414,46 +1104,38 @@ impl Db {
 
         let (loaded_ver, idx) = self.with_conn(|conn| {
             let v = self.versions.episodes.load(Ordering::Acquire);
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, title, scope_label, channel, conversation_id,
-                        status, summary, updated_at
-                 FROM episodes
-                 ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END,
-                          updated_at DESC",
+            let out = query_vec(
+                conn,
+                &format!(
+                    "SELECT id, title, scope_label, channel, conversation_id, status, summary, updated_at
+                     FROM episodes {EPISODE_ORDER}"
+                ),
+                [],
+                |row| {
+                    let (title, scope_label, ch_str, status_str, summary, updated): (
+                        String, String, String, String, String, String,
+                    ) = (row.get(1)?, row.get(2)?, row.get(3)?, row.get(5)?, row.get(6)?, row.get(7)?);
+                    let updated_at_utc = DateTime::parse_from_rfc3339(&updated).ok().map(|dt| dt.with_timezone(&Utc));
+                    let scope_label_lower = scope_label.trim().to_lowercase();
+                    let search_text_lower = format!("{title} {summary}").to_lowercase();
+                    Ok(IndexedEpisode {
+                        dto: EpisodeDto {
+                            id: row.get(0)?,
+                            title,
+                            scope_label,
+                            channel: ChannelKind::from_db(&ch_str),
+                            conversation_id: row.get(4)?,
+                            source_missing: false,
+                            status: EpisodeStatus::from_db(&status_str),
+                            summary,
+                            updated_at: String::new(),
+                        },
+                        updated_at_utc,
+                        scope_label_lower,
+                        search_text_lower,
+                    })
+                },
             )?;
-            let rows = stmt.query_map([], |row| {
-                let title: String = row.get(1)?;
-                let scope_label: String = row.get(2)?;
-                let ch_str: String = row.get(3)?;
-                let status_str: String = row.get(5)?;
-                let summary: String = row.get(6)?;
-                let updated: String = row.get(7)?;
-                let updated_at_utc = DateTime::parse_from_rfc3339(&updated)
-                    .ok()
-                    .map(|dt| dt.with_timezone(&Utc));
-                let scope_label_lower = scope_label.trim().to_lowercase();
-                let search_text_lower = format!("{title} {summary}").to_lowercase();
-                Ok(IndexedEpisode {
-                    dto: EpisodeDto {
-                        id: row.get(0)?,
-                        title,
-                        scope_label,
-                        channel: ChannelKind::from_db(&ch_str),
-                        conversation_id: row.get(4)?,
-                        source_missing: false,
-                        status: EpisodeStatus::from_db(&status_str),
-                        summary,
-                        updated_at: String::new(),
-                    },
-                    updated_at_utc,
-                    scope_label_lower,
-                    search_text_lower,
-                })
-            })?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
             Ok((v, Arc::new(EpisodesIndex::build(out))))
         })?;
 
@@ -1465,13 +1147,11 @@ impl Db {
         Ok(idx)
     }
 
-    /// One `episodes` row in the DTO shape both the list and the single-row read return.
     fn episode_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EpisodeDto> {
         #[cfg(test)]
         crate::db::bench::bump_rows();
-        let ch_str: String = row.get(3)?;
-        let status_str: String = row.get(6)?;
-        let updated: String = row.get(8)?;
+        let (ch_str, status_str, updated): (String, String, String) =
+            (row.get(3)?, row.get(6)?, row.get(8)?);
         Ok(EpisodeDto {
             id: row.get(0)?,
             title: row.get(1)?,
@@ -1485,23 +1165,9 @@ impl Db {
         })
     }
 
-    /// One episode by primary key: the edit path's source lookup reads that row instead of
-    /// building every episode DTO in the table.
     pub(crate) fn get_episode_conn(conn: &Connection, id: &str) -> AppResult<Option<EpisodeDto>> {
         Self::refresh_stale_episodes_conn(conn, Utc::now())?;
-        conn.query_row(
-            "SELECT id, title, scope_label, channel, conversation_id,
-                    CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
-                        SELECT 1 FROM conversations c WHERE c.id = episodes.conversation_id
-                    ) THEN 1 ELSE 0 END,
-                    status, summary, updated_at
-             FROM episodes
-             WHERE id = ?1",
-            params![id],
-            Self::episode_from_row,
-        )
-        .optional()
-        .map_err(Into::into)
+        query_opt(conn, &format!("{EPISODE_SELECT} WHERE id = ?1"), params![id], Self::episode_from_row)
     }
 
     pub fn get_episode(&self, id: &str) -> AppResult<Option<EpisodeDto>> {
@@ -1518,8 +1184,7 @@ impl Db {
         summary: &str,
         conversation_id: Option<&str>,
     ) -> AppResult<EpisodeDto> {
-        let id = format!("ep-{}", Uuid::new_v4().simple());
-        let now = now_iso();
+        let (id, now) = (format!("ep-{}", Uuid::new_v4().simple()), now_iso());
         conn.execute(
             "INSERT INTO episodes (id, title, scope_label, channel, status, summary, created_at, updated_at, conversation_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
@@ -1547,17 +1212,7 @@ impl Db {
         summary: &str,
         conversation_id: Option<&str>,
     ) -> AppResult<EpisodeDto> {
-        self.with_conn(|conn| {
-            Self::create_episode_conn(
-                conn,
-                title,
-                scope_label,
-                channel,
-                status,
-                summary,
-                conversation_id,
-            )
-        })
+        self.with_conn(|conn| Self::create_episode_conn(conn, title, scope_label, channel, status, summary, conversation_id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1572,32 +1227,15 @@ impl Db {
         conversation_id: Option<&str>,
     ) -> AppResult<EpisodeDto> {
         let now = now_iso();
-        let existing_status: String = conn
-            .query_row(
-                "SELECT status FROM episodes WHERE id = ?1",
-                params![id],
-                |row| row.get(0),
-            )
-            .optional()?
+        let existing_status: String = query_opt(conn, "SELECT status FROM episodes WHERE id = ?1", params![id], |row| row.get(0))?
             .ok_or_else(|| AppError::NotFound("未找到该话题线索".to_string()))?;
         let final_status = status.unwrap_or_else(|| EpisodeStatus::from_db(&existing_status));
-
         conn.execute(
             "UPDATE episodes
              SET title = ?2, scope_label = ?3, channel = ?4, status = ?5, summary = ?6, updated_at = ?7, conversation_id = ?8
              WHERE id = ?1",
-            params![
-                id,
-                title.trim(),
-                scope_label.trim(),
-                channel.as_str(),
-                final_status.as_str(),
-                summary.trim(),
-                now,
-                conversation_id
-            ],
+            params![id, title.trim(), scope_label.trim(), channel.as_str(), final_status.as_str(), summary.trim(), now, conversation_id],
         )?;
-
         Ok(EpisodeDto {
             id: id.to_string(),
             title: title.trim().to_string(),
@@ -1622,28 +1260,11 @@ impl Db {
         summary: &str,
         conversation_id: Option<&str>,
     ) -> AppResult<EpisodeDto> {
-        self.with_conn(|conn| {
-            Self::update_episode_conn(
-                conn,
-                id,
-                title,
-                scope_label,
-                channel,
-                status,
-                summary,
-                conversation_id,
-            )
-        })
+        self.with_conn(|conn| Self::update_episode_conn(conn, id, title, scope_label, channel, status, summary, conversation_id))
     }
 
     pub fn delete_episode(&self, id: &str) -> AppResult<()> {
-        self.with_conn(|conn| {
-            let changed = conn.execute("DELETE FROM episodes WHERE id = ?1", params![id])?;
-            if changed == 0 {
-                return Err(AppError::NotFound("未找到该话题线索".to_string()));
-            }
-            Ok(())
-        })
+        self.with_conn(|conn| delete_by_id(conn, "DELETE FROM episodes WHERE id = ?1", params![id], "未找到该话题线索"))
     }
 
     pub(crate) fn upsert_episode_from_digest_conn_with_reopen(
@@ -1656,33 +1277,21 @@ impl Db {
         allow_reopen_resolved: bool,
     ) -> AppResult<EpisodeDto> {
         let needle = memory_dedupe_key(title);
-        // Only this conversation's episodes can match, so the dedupe scan is scoped to it and
-        // keeps the same open-first / newest-first order the whole-table list used to return.
         let existing_id: Option<(String, EpisodeStatus)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, title, status
-                 FROM episodes
-                 WHERE conversation_id = ?1
-                 ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END,
-                          updated_at DESC",
-            )?;
+            let mut stmt = conn.prepare(&format!("SELECT id, title, status FROM episodes WHERE conversation_id = ?1 {EPISODE_ORDER}"))?;
             let mut rows = stmt.query(params![conversation_id])?;
             let mut found = None;
             while let Some(row) = rows.next()? {
                 #[cfg(test)]
                 crate::db::bench::bump_rows();
-                let candidate_title: String = row.get(1)?;
-                if memory_dedupe_key(&candidate_title) == needle {
-                    let status: String = row.get(2)?;
-                    found = Some((row.get(0)?, EpisodeStatus::from_db(&status)));
+                if memory_dedupe_key(&row.get::<_, String>(1)?) == needle {
+                    found = Some((row.get(0)?, EpisodeStatus::from_db(&row.get::<_, String>(2)?)));
                     break;
                 }
             }
             found
         };
         if let Some((existing_id, existing_status)) = existing_id {
-            // A normal digest may refresh a stale topic, but it cannot reopen a topic that
-            // was explicitly completed. The model must opt into a new plan via `reopen`.
             let final_status = if existing_status == EpisodeStatus::Resolved
                 && status != EpisodeStatus::Resolved
                 && !allow_reopen_resolved
@@ -1691,26 +1300,9 @@ impl Db {
             } else {
                 status
             };
-            return Self::update_episode_conn(
-                conn,
-                &existing_id,
-                title,
-                scope_label,
-                channel,
-                Some(final_status),
-                summary,
-                Some(conversation_id),
-            );
+            return Self::update_episode_conn(conn, &existing_id, title, scope_label, channel, Some(final_status), summary, Some(conversation_id));
         }
-        Self::create_episode_conn(
-            conn,
-            title,
-            scope_label,
-            channel,
-            status,
-            summary,
-            Some(conversation_id),
-        )
+        Self::create_episode_conn(conn, title, scope_label, channel, status, summary, Some(conversation_id))
     }
 
     pub fn upsert_episode_from_digest(
@@ -1723,15 +1315,7 @@ impl Db {
         conversation_id: &str,
     ) -> AppResult<EpisodeDto> {
         self.with_conn(|conn| {
-            Self::upsert_episode_from_digest_conn_with_reopen(
-                conn,
-                title,
-                scope_label,
-                (channel, conversation_id),
-                status,
-                summary,
-                true,
-            )
+            Self::upsert_episode_from_digest_conn_with_reopen(conn, title, scope_label, (channel, conversation_id), status, summary, true)
         })
     }
 }

@@ -115,9 +115,15 @@ pub type LlmStream = Pin<Box<dyn Stream<Item = AppResult<LlmStreamEvent>> + Send
 
 #[async_trait]
 pub trait LlmGateway: Send + Sync {
-    async fn chat_stream(&self, req: LlmRequest) -> AppResult<LlmStream>;
-    async fn chat_complete(&self, req: LlmRequest) -> AppResult<String>;
-    async fn chat_complete_turn(&self, req: LlmRequest) -> AppResult<LlmTurnOutput>;
+    async fn chat_stream(&self, _req: LlmRequest) -> AppResult<LlmStream> {
+        Err(AppError::BadRequest("not used".to_string()))
+    }
+    async fn chat_complete(&self, _req: LlmRequest) -> AppResult<String> {
+        Err(AppError::BadRequest("not used".to_string()))
+    }
+    async fn chat_complete_turn(&self, _req: LlmRequest) -> AppResult<LlmTurnOutput> {
+        Err(AppError::BadRequest("not used".to_string()))
+    }
     /// Whether inbound external channel turns should stream tokens live via `chat_stream`.
     /// Production `HttpLlmGateway` returns `true`; legacy test mocks default to `false`.
     fn prefers_inbound_stream(&self) -> bool {
@@ -130,8 +136,12 @@ pub trait LlmGateway: Send + Sync {
     ) -> AppResult<Option<LlmTurnOutput>> {
         Ok(None)
     }
-    async fn generate_image(&self, prompt: &str, size: Option<&str>) -> AppResult<GeneratedImage>;
-    async fn test_provider(&self, provider: &ProviderRecord) -> AppResult<String>;
+    async fn generate_image(&self, _prompt: &str, _size: Option<&str>) -> AppResult<GeneratedImage> {
+        Err(AppError::BadRequest("not used".to_string()))
+    }
+    async fn test_provider(&self, _provider: &ProviderRecord) -> AppResult<String> {
+        Ok("ok".to_string())
+    }
 }
 
 /// One Server-Sent Events frame: the joined `data:` lines and the optional `event:` name.

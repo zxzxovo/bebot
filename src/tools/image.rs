@@ -148,8 +148,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use crate::core::llm::{GeneratedImage, LlmRequest, LlmStream, LlmTurnOutput};
-    use crate::db::ProviderRecord;
+    use crate::core::llm::GeneratedImage;
 
     /// Succeeds only after `failures_left` upstream errors; records each attempted call.
     struct FlakyImageGateway {
@@ -170,18 +169,6 @@ mod tests {
 
     #[async_trait]
     impl LlmGateway for FlakyImageGateway {
-        async fn chat_stream(&self, _req: LlmRequest) -> AppResult<LlmStream> {
-            Err(AppError::BadRequest("not used".to_string()))
-        }
-
-        async fn chat_complete(&self, _req: LlmRequest) -> AppResult<String> {
-            Ok(String::new())
-        }
-
-        async fn chat_complete_turn(&self, _req: LlmRequest) -> AppResult<LlmTurnOutput> {
-            Ok(LlmTurnOutput::default())
-        }
-
         async fn generate_image(
             &self,
             _prompt: &str,
@@ -202,10 +189,6 @@ mod tests {
                 mime_type: "image/png".to_string(),
                 revised_prompt: None,
             })
-        }
-
-        async fn test_provider(&self, _provider: &ProviderRecord) -> AppResult<String> {
-            Ok("ok".to_string())
         }
     }
 

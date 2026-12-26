@@ -109,10 +109,7 @@ impl RoutineRunner {
             Err(_) => return Vec::new(),
         };
         let claimed = match db.claim_due_routines(
-            now_utc,
-            chrono::Duration::seconds(CLAIM_LEASE_SECONDS),
-            &running,
-            permits.len(),
+            now_utc, chrono::Duration::seconds(CLAIM_LEASE_SECONDS), &running, permits.len(),
         ) {
             Ok(list) => list,
             Err(err) => {
@@ -126,26 +123,14 @@ impl RoutineRunner {
             if let Ok(mut set) = self.in_flight.lock() {
                 set.insert(routine.id.clone());
             }
-            let guard = InFlightGuard {
-                in_flight: self.in_flight.clone(),
-                routine_id: routine.id.clone(),
-            };
-            let db = db.clone();
-            let brain = brain.clone();
-            let channels = channels.clone();
+            let guard = InFlightGuard { in_flight: self.in_flight.clone(), routine_id: routine.id.clone() };
+            let (db, brain, channels) = (db.clone(), brain.clone(), channels.clone());
             // No await between admission and spawn, and no permit wait in the task.
             handles.push(tokio::spawn(async move {
-                let _guard = guard;
-                let _permit = permit;
-                if execute_and_deliver_routine(
-                    &db,
-                    &brain,
-                    &channels,
-                    &routine,
-                    RoutineTrigger::Scheduled,
-                )
-                .await
-                .is_err()
+                let (_guard, _permit) = (guard, permit);
+                if execute_and_deliver_routine(&db, &brain, &channels, &routine, RoutineTrigger::Scheduled)
+                    .await
+                    .is_err()
                 {
                     tracing::warn!(routine_id = %routine.id, "routine execution failed");
                 }
@@ -186,42 +171,24 @@ pub async fn execute_and_deliver_routine(
 ) -> AppResult<ChatMessageDto> {
     let now = Utc::now();
     if trigger == RoutineTrigger::Scheduled
-        && !db.routine_claim_is_current(
-            routine,
-            now,
-            chrono::Duration::seconds(CLAIM_LEASE_SECONDS),
-        )?
+        && !db.routine_claim_is_current(routine, now, chrono::Duration::seconds(CLAIM_LEASE_SECONDS))?
     {
-        return Err(crate::error::AppError::BadRequest(
-            "定时任务领取已失效，未开始执行".to_string(),
-        ));
+        return Err(crate::error::AppError::BadRequest("定时任务领取已失效，未开始执行".to_string()));
     }
-    let generated = match brain.run_routine(routine).await {
+    let (mut msg, media_paths) = match brain.run_routine(routine).await {
         Ok(produced) => produced,
         Err(err) => {
-            record_run_result(
-                db,
-                routine,
-                trigger,
-                now,
-                RoutineRunResult::Error,
-                Some(&err.to_string()),
-            );
+            record_run_result(db, routine, trigger, now, RoutineRunResult::Error, Some(&err.to_string()));
             return Err(err);
         }
     };
 
-    let (mut msg, media_paths) = generated;
-    let (result, detail) =
-        deliver_routine_message(db, channels, routine, &mut msg, media_paths).await;
+    let (result, detail) = deliver_routine_message(db, channels, routine, &mut msg, media_paths).await;
     record_run_result(db, routine, trigger, now, result, detail.as_deref());
 
     tracing::info!(
-        routine_id = %routine.id,
-        conversation_id = %routine.conversation_id,
-        trigger = ?trigger,
-        result = result.as_str(),
-        "routine executed"
+        routine_id = %routine.id, conversation_id = %routine.conversation_id,
+        trigger = ?trigger, result = result.as_str(), "routine executed"
     );
     Ok(msg)
 }
@@ -250,9 +217,7 @@ async fn deliver_routine_message(
     };
 
     let mentions = crate::core::resolve_conversation_mentions(db, &conv, None)
-        .map(|resolved| {
-            crate::core::extract_matched_mentions(&msg.content, &resolved.outbound_candidates)
-        })
+        .map(|resolved| crate::core::extract_matched_mentions(&msg.content, &resolved.outbound_candidates))
         .unwrap_or_default();
 
     let outcome = channels
@@ -270,42 +235,20 @@ async fn deliver_routine_message(
         .await;
 
     if let Err(err) = db.set_message_delivery_status(
-        &msg.id,
-        outcome.status,
-        outcome.platform_message_id.as_deref(),
-        outcome.detail.as_deref(),
+        &msg.id, outcome.status, outcome.platform_message_id.as_deref(), outcome.detail.as_deref(),
     ) {
-        tracing::warn!(
-            message_id = %msg.id,
-            error = %err,
-            "failed to record routine message delivery status"
-        );
+        tracing::warn!(message_id = %msg.id, error = %err, "failed to record routine message delivery status");
     }
     msg.delivery_status = Some(outcome.status);
 
-    let reason = outcome
-        .detail
-        .clone()
-        .unwrap_or_else(|| outcome.error_text());
+    let reason = outcome.detail.clone().unwrap_or_else(|| outcome.error_text());
     if outcome.is_failed() {
-        // Explicit failure: the platform rejected the send, or a local failure stopped it.
-        return (
-            RoutineRunResult::Error,
-            Some(format!("已生成消息但渠道推送失败：{reason}")),
-        );
+        return (RoutineRunResult::Error, Some(format!("已生成消息但渠道推送失败：{reason}")));
     }
     match outcome.status {
         DeliveryStatus::Sent => (RoutineRunResult::Ok, None),
-        DeliveryStatus::Partial => (
-            RoutineRunResult::Error,
-            Some(format!("渠道部分送达，消息不完整：{reason}")),
-        ),
-        // Pending and Unknown alike: the attempt returned without a confirmed result, so the
-        // routine is not a success and the send must not be repeated automatically.
-        _ => (
-            RoutineRunResult::Unknown,
-            Some(format!("渠道送达结果未知，未自动重发：{reason}")),
-        ),
+        DeliveryStatus::Partial => (RoutineRunResult::Error, Some(format!("渠道部分送达，消息不完整：{reason}"))),
+        _ => (RoutineRunResult::Unknown, Some(format!("渠道送达结果未知，未自动重发：{reason}"))),
     }
 }
 
@@ -342,9 +285,9 @@ fn record_run_result(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::llm::{GeneratedImage, LlmGateway, LlmRequest, LlmStream, LlmTurnOutput};
+    use crate::core::llm::{LlmGateway, LlmRequest, LlmTurnOutput};
     use crate::core::media::MediaStore;
-    use crate::db::ProviderRecord;
+    use crate::db::ConversationRecord;
     use crate::db::soul::compute_next_run_at;
     use crate::error::AppError;
     use crate::types::{RoutineScheduleKind, UpsertRoutineRequest};
@@ -354,8 +297,7 @@ mod tests {
 
     const REPLY_TEXT: &str = "定时消息已生成";
 
-    /// Answers every routine prompt with a fixed line, and blocks the routine whose prompt
-    /// carries `slow_needle` on `gate` so a test can watch the others finish first.
+    /// Answers every routine prompt with a fixed line, optionally blocking a matching prompt on `gate`.
     struct GatedLlm {
         slow_needle: Option<String>,
         gate: Option<Arc<Barrier>>,
@@ -363,26 +305,21 @@ mod tests {
     }
 
     impl GatedLlm {
-        fn prompt_matches(&self, req: &LlmRequest) -> bool {
-            let Some(needle) = self.slow_needle.as_deref() else {
-                return false;
-            };
-            req.messages.iter().any(|m| m.content.contains(needle))
+        fn fast() -> Arc<dyn LlmGateway> {
+            Arc::new(Self { slow_needle: None, gate: None, entered: None })
+        }
+
+        fn gated(needle: &str, gate: Arc<Barrier>, entered: Option<Arc<Semaphore>>) -> Arc<dyn LlmGateway> {
+            Arc::new(Self { slow_needle: Some(needle.to_string()), gate: Some(gate), entered })
         }
     }
 
     #[async_trait]
     impl LlmGateway for GatedLlm {
-        async fn chat_stream(&self, _req: LlmRequest) -> AppResult<LlmStream> {
-            Err(AppError::BadRequest("not used".to_string()))
-        }
-
-        async fn chat_complete(&self, _req: LlmRequest) -> AppResult<String> {
-            Ok("{}".to_string())
-        }
-
+        async fn chat_complete(&self, _req: LlmRequest) -> AppResult<String> { Ok("{}".to_string()) }
         async fn chat_complete_turn(&self, req: LlmRequest) -> AppResult<LlmTurnOutput> {
-            if self.prompt_matches(&req)
+            if let Some(needle) = self.slow_needle.as_deref()
+                && req.messages.iter().any(|m| m.content.contains(needle))
                 && let Some(gate) = &self.gate
             {
                 if let Some(entered) = &self.entered {
@@ -390,63 +327,25 @@ mod tests {
                 }
                 gate.wait().await;
             }
-            Ok(LlmTurnOutput {
-                text: REPLY_TEXT.to_string(),
-                tool_calls: Vec::new(),
-            })
-        }
-
-        async fn generate_image(
-            &self,
-            _prompt: &str,
-            _size: Option<&str>,
-        ) -> AppResult<GeneratedImage> {
-            Err(AppError::BadRequest("not used".to_string()))
-        }
-
-        async fn test_provider(&self, _provider: &ProviderRecord) -> AppResult<String> {
-            Ok("ok".to_string())
+            Ok(LlmTurnOutput { text: REPLY_TEXT.to_string(), tool_calls: Vec::new() })
         }
     }
 
-    /// Fails generation, so the run never produces a message.
     struct FailingLlm;
 
     #[async_trait]
     impl LlmGateway for FailingLlm {
-        async fn chat_stream(&self, _req: LlmRequest) -> AppResult<LlmStream> {
-            Err(AppError::BadRequest("not used".to_string()))
-        }
-
-        async fn chat_complete(&self, _req: LlmRequest) -> AppResult<String> {
-            Ok("{}".to_string())
-        }
-
+        async fn chat_complete(&self, _req: LlmRequest) -> AppResult<String> { Ok("{}".to_string()) }
         async fn chat_complete_turn(&self, _req: LlmRequest) -> AppResult<LlmTurnOutput> {
             Err(AppError::Upstream("模型不可用".to_string()))
         }
-
-        async fn generate_image(
-            &self,
-            _prompt: &str,
-            _size: Option<&str>,
-        ) -> AppResult<GeneratedImage> {
-            Err(AppError::BadRequest("not used".to_string()))
-        }
-
-        async fn test_provider(&self, _provider: &ProviderRecord) -> AppResult<String> {
-            Ok("ok".to_string())
-        }
     }
 
-    /// A silent brain plus a channel manager with no live account: external delivery fails,
-    /// web conversations need none.
     fn test_stack(db: &Db, llm: Arc<dyn LlmGateway>, tag: &str) -> (Brain, ChannelManager) {
-        let media_dir = std::env::temp_dir().join(format!(
+        let media = MediaStore::new(std::env::temp_dir().join(format!(
             "bebot-routine-{tag}-{}",
             uuid::Uuid::new_v4().simple()
-        ));
-        let media = MediaStore::new(media_dir);
+        )));
         let tools = crate::tools::build_default_registry(db.clone(), llm.clone(), media.clone());
         let brain = Brain::new(db.clone(), llm, tools, media);
         let channels = ChannelManager::new(db.clone(), brain.clone());
@@ -469,6 +368,35 @@ mod tests {
         }
     }
 
+    fn seed_web_routine(
+        db: &Db,
+        title: &str,
+        kind: RoutineScheduleKind,
+        spec: &str,
+        prompt: &str,
+    ) -> (ConversationRecord, RoutineRecord) {
+        let conv = db.create_web_conversation(Some(title)).unwrap();
+        let routine = db.create_routine(&routine_request(&conv.id, kind, spec, prompt)).unwrap();
+        (conv, routine)
+    }
+
+    fn assert_plan_unchanged(after: &RoutineRecord, before: &RoutineRecord, ctx: &str) {
+        assert_eq!(after.enabled, before.enabled, "{ctx}: enabled");
+        assert_eq!(after.next_run_at, before.next_run_at, "{ctx}: next_run_at");
+        assert_eq!(after.last_run_at, before.last_run_at, "{ctx}: last_run_at");
+        assert_eq!(after.last_status, before.last_status, "{ctx}: last_status");
+        assert_eq!(after.last_error, before.last_error, "{ctx}: last_error");
+        assert_eq!(after.run_version, before.run_version, "{ctx}: run_version");
+    }
+
+    async fn wait_entered(sem: &Semaphore) {
+        tokio::time::timeout(Duration::from_secs(10), sem.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+    }
+
     fn temp_db_path(tag: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("bebot-{tag}-{}.db", uuid::Uuid::new_v4().simple()))
     }
@@ -485,85 +413,27 @@ mod tests {
         ];
         for (kind, spec) in cases {
             let db = Db::open_in_memory().unwrap();
-            let conv = db.create_web_conversation(Some("试跑")).unwrap();
-            let routine = db
-                .create_routine(&routine_request(&conv.id, kind, spec, "提醒我喝水"))
-                .unwrap();
-            let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-                slow_needle: None,
-                gate: None,
-                entered: None,
-            });
-            let (brain, channels) = test_stack(&db, llm, "manual");
+            let (conv, routine) = seed_web_routine(&db, "试跑", kind, spec, "提醒我喝水");
+            let (brain, channels) = test_stack(&db, GatedLlm::fast(), "manual");
 
-            let msg = execute_and_deliver_routine(
-                &db,
-                &brain,
-                &channels,
-                &routine,
-                RoutineTrigger::Manual,
-            )
-            .await
-            .unwrap();
-            assert!(
-                msg.content.contains(REPLY_TEXT),
-                "{kind:?}: {}",
-                msg.content
-            );
-            assert!(
-                msg.delivery_status.is_none(),
-                "{kind:?}: a web conversation tracks no delivery status"
-            );
-            assert_eq!(
-                db.list_messages(&conv.id, 10).unwrap().len(),
-                1,
-                "{kind:?}: the trial really produced the message"
-            );
+            let msg = execute_and_deliver_routine(&db, &brain, &channels, &routine, RoutineTrigger::Manual)
+                .await
+                .unwrap();
+            assert!(msg.content.contains(REPLY_TEXT), "{kind:?}: {}", msg.content);
+            assert!(msg.delivery_status.is_none(), "{kind:?}: a web conversation tracks no delivery status");
+            assert_eq!(db.list_messages(&conv.id, 10).unwrap().len(), 1, "{kind:?}: the trial really produced the message");
 
             let after = db.get_routine(&routine.id).unwrap().unwrap();
-            assert_eq!(after.enabled, routine.enabled, "{kind:?}: enabled");
-            assert_eq!(
-                after.next_run_at, routine.next_run_at,
-                "{kind:?}: next_run_at"
-            );
-            assert_eq!(
-                after.last_run_at, routine.last_run_at,
-                "{kind:?}: last_run_at"
-            );
-            assert_eq!(
-                after.last_status, routine.last_status,
-                "{kind:?}: last_status"
-            );
-            assert_eq!(after.last_error, routine.last_error, "{kind:?}: last_error");
-            assert_eq!(
-                after.run_version, routine.run_version,
-                "{kind:?}: run_version"
-            );
-            assert!(
-                after.claim_token.is_none(),
-                "{kind:?}: the trial owns no claim"
-            );
+            assert_plan_unchanged(&after, &routine, &format!("{kind:?}"));
+            assert!(after.claim_token.is_none(), "{kind:?}: the trial owns no claim");
         }
     }
 
     #[tokio::test]
     async fn a_one_shot_routine_still_fires_at_its_original_time_after_a_trial() {
         let db = Db::open_in_memory().unwrap();
-        let conv = db.create_web_conversation(Some("一次性")).unwrap();
-        let routine = db
-            .create_routine(&routine_request(
-                &conv.id,
-                RoutineScheduleKind::Once,
-                "+30m",
-                "提醒我喝水",
-            ))
-            .unwrap();
-        let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-            slow_needle: None,
-            gate: None,
-            entered: None,
-        });
-        let (brain, channels) = test_stack(&db, llm, "once");
+        let (_conv, routine) = seed_web_routine(&db, "一次性", RoutineScheduleKind::Once, "+30m", "提醒我喝水");
+        let (brain, channels) = test_stack(&db, GatedLlm::fast(), "once");
 
         execute_and_deliver_routine(&db, &brain, &channels, &routine, RoutineTrigger::Manual)
             .await
@@ -571,76 +441,34 @@ mod tests {
 
         let due_at = Utc::now() + ChronoDuration::minutes(31);
         let claimed = db
-            .claim_due_routines(
-                due_at,
-                ChronoDuration::minutes(15),
-                &[],
-                MAX_CONCURRENT_RUNS,
-            )
+            .claim_due_routines(due_at, ChronoDuration::minutes(15), &[], MAX_CONCURRENT_RUNS)
             .unwrap();
-        assert_eq!(
-            claimed.len(),
-            1,
-            "the trial did not consume the one-shot plan"
-        );
+        assert_eq!(claimed.len(), 1, "the trial did not consume the one-shot plan");
         assert_eq!(claimed[0].next_run_at, routine.next_run_at);
-        assert!(
-            db.complete_routine_run(&claimed[0], due_at, RoutineRunResult::Ok, None)
-                .unwrap()
-        );
+        assert!(db.complete_routine_run(&claimed[0], due_at, RoutineRunResult::Ok, None).unwrap());
         let after = db.get_routine(&routine.id).unwrap().unwrap();
-        assert!(!after.enabled);
-        assert!(after.next_run_at.is_none());
-        assert_eq!(after.last_status, "ok");
+        assert!(!after.enabled && after.next_run_at.is_none() && after.last_status == "ok");
     }
 
     #[tokio::test]
     async fn a_failed_trial_leaves_the_formal_plan_untouched() {
         let db = Db::open_in_memory().unwrap();
-        let conv = db.create_web_conversation(Some("试跑失败")).unwrap();
-        let routine = db
-            .create_routine(&routine_request(
-                &conv.id,
-                RoutineScheduleKind::Daily,
-                "09:00",
-                "提醒我喝水",
-            ))
-            .unwrap();
-        let llm: Arc<dyn LlmGateway> = Arc::new(FailingLlm);
-        let (brain, channels) = test_stack(&db, llm, "manual-fail");
+        let (conv, routine) = seed_web_routine(&db, "试跑失败", RoutineScheduleKind::Daily, "09:00", "提醒我喝水");
+        let (brain, channels) = test_stack(&db, Arc::new(FailingLlm), "manual-fail");
 
-        let failed =
-            execute_and_deliver_routine(&db, &brain, &channels, &routine, RoutineTrigger::Manual)
-                .await;
+        let failed = execute_and_deliver_routine(&db, &brain, &channels, &routine, RoutineTrigger::Manual).await;
         assert!(failed.is_err(), "the trial reports the generation failure");
 
         let after = db.get_routine(&routine.id).unwrap().unwrap();
-        assert_eq!(after.enabled, routine.enabled);
-        assert_eq!(after.next_run_at, routine.next_run_at);
-        assert_eq!(after.last_run_at, routine.last_run_at);
-        assert_eq!(after.last_status, routine.last_status);
-        assert_eq!(after.last_error, routine.last_error);
+        assert_plan_unchanged(&after, &routine, "failed-trial");
         assert!(db.list_messages(&conv.id, 10).unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn a_trial_during_an_active_claim_leaves_the_plan_alone() {
         let db = Db::open_in_memory().unwrap();
-        let conv = db.create_web_conversation(Some("试跑与正式并发")).unwrap();
-        let routine = db
-            .create_routine(&routine_request(
-                &conv.id,
-                RoutineScheduleKind::Interval,
-                "30",
-                "提醒我喝水",
-            ))
-            .unwrap();
-        let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-            slow_needle: None,
-            gate: None,
-            entered: None,
-        });
-        let (brain, channels) = test_stack(&db, llm, "trial-vs-claim");
+        let (_conv, routine) = seed_web_routine(&db, "试跑与正式并发", RoutineScheduleKind::Interval, "30", "提醒我喝水");
+        let (brain, channels) = test_stack(&db, GatedLlm::fast(), "trial-vs-claim");
 
         let due = Utc::now() + ChronoDuration::minutes(31);
         let claimed = db
@@ -649,15 +477,9 @@ mod tests {
         assert_eq!(claimed.len(), 1);
 
         // Worst case: the trial is handed the claimed snapshot itself.
-        let msg = execute_and_deliver_routine(
-            &db,
-            &brain,
-            &channels,
-            &claimed[0],
-            RoutineTrigger::Manual,
-        )
-        .await
-        .unwrap();
+        let msg = execute_and_deliver_routine(&db, &brain, &channels, &claimed[0], RoutineTrigger::Manual)
+            .await
+            .unwrap();
         assert!(msg.delivery_status.is_none());
 
         let after = db.get_routine(&routine.id).unwrap().unwrap();
@@ -666,11 +488,7 @@ mod tests {
         assert_eq!(after.claim_token, claimed[0].claim_token);
         assert_eq!(after.run_version, claimed[0].run_version);
 
-        // The formal run still owns the period and can complete it afterwards.
-        assert!(
-            db.complete_routine_run(&claimed[0], due, RoutineRunResult::Ok, None)
-                .unwrap()
-        );
+        assert!(db.complete_routine_run(&claimed[0], due, RoutineRunResult::Ok, None).unwrap());
         let done = db.get_routine(&routine.id).unwrap().unwrap();
         assert_eq!(done.last_status, "ok");
         assert!(done.next_run_at.as_deref().unwrap() > claimed[0].next_run_at.as_deref().unwrap());
@@ -681,62 +499,28 @@ mod tests {
     #[tokio::test]
     async fn a_slow_routine_does_not_block_a_fast_one() {
         let db = Db::open_in_memory().unwrap();
-        let slow_conv = db.create_web_conversation(Some("慢任务")).unwrap();
-        let fast_conv = db.create_web_conversation(Some("快任务")).unwrap();
-        let slow = db
-            .create_routine(&routine_request(
-                &slow_conv.id,
-                RoutineScheduleKind::Interval,
-                "1",
-                "慢任务：写一份长报告",
-            ))
-            .unwrap();
-        let fast = db
-            .create_routine(&routine_request(
-                &fast_conv.id,
-                RoutineScheduleKind::Interval,
-                "1",
-                "快任务：提醒喝水",
-            ))
-            .unwrap();
+        let (slow_conv, slow) = seed_web_routine(&db, "慢任务", RoutineScheduleKind::Interval, "1", "慢任务：写一份长报告");
+        let (fast_conv, fast) = seed_web_routine(&db, "快任务", RoutineScheduleKind::Interval, "1", "快任务：提醒喝水");
 
         let gate = Arc::new(Barrier::new(2));
-        let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-            slow_needle: Some("慢任务".to_string()),
-            gate: Some(gate.clone()),
-            entered: None,
-        });
-        let (brain, channels) = test_stack(&db, llm, "concurrency");
+        let (brain, channels) = test_stack(&db, GatedLlm::gated("慢任务", gate.clone(), None), "concurrency");
 
         let due = Utc::now() + ChronoDuration::minutes(2);
-        let runner = RoutineRunner::new(MAX_CONCURRENT_RUNS);
-        let handles = runner.start_due(&db, &brain, &channels, due).await;
-        assert_eq!(
-            handles.len(),
-            2,
-            "both due routines were claimed in one tick"
-        );
+        let handles = RoutineRunner::new(MAX_CONCURRENT_RUNS)
+            .start_due(&db, &brain, &channels, due)
+            .await;
+        assert_eq!(handles.len(), 2, "both due routines were claimed in one tick");
 
         // While the slow routine is still blocked on the gate, the fast one finishes.
         let fast_done = tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                if !db.list_messages(&fast_conv.id, 10).unwrap().is_empty() {
-                    break;
-                }
+            while db.list_messages(&fast_conv.id, 10).unwrap().is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await;
-        assert!(
-            fast_done.is_ok(),
-            "the fast routine finishes while the slow one is blocked"
-        );
-        assert!(
-            db.list_messages(&slow_conv.id, 10).unwrap().is_empty(),
-            "the slow routine has not produced anything yet"
-        );
+        assert!(fast_done.is_ok(), "the fast routine finishes while the slow one is blocked");
+        assert!(db.list_messages(&slow_conv.id, 10).unwrap().is_empty(), "the slow routine has not produced anything yet");
 
-        // Release the slow routine and let both tasks finish.
         let _ = tokio::time::timeout(Duration::from_secs(10), gate.wait()).await;
         for handle in handles {
             tokio::time::timeout(Duration::from_secs(10), handle)
@@ -744,7 +528,6 @@ mod tests {
                 .expect("routine task finishes")
                 .unwrap();
         }
-
         for id in [&slow.id, &fast.id] {
             let row = db.get_routine(id).unwrap().unwrap();
             assert_eq!(row.last_status, "ok");
@@ -755,48 +538,18 @@ mod tests {
     #[tokio::test]
     async fn due_once_routines_beyond_capacity_survive_recovery_and_eventually_run() {
         let db = Db::open_in_memory().unwrap();
-        let mut routines = Vec::new();
-        for index in 0..3 {
-            let conv = db
-                .create_web_conversation(Some(&format!("容量 {index}")))
-                .unwrap();
-            routines.push(
-                db.create_routine(&routine_request(
-                    &conv.id,
-                    RoutineScheduleKind::Once,
-                    "+15m",
-                    "阻塞任务",
-                ))
-                .unwrap(),
-            );
-        }
+        let routines: Vec<_> = (0..3)
+            .map(|i| seed_web_routine(&db, &format!("容量 {i}"), RoutineScheduleKind::Once, "+15m", "阻塞任务").1)
+            .collect();
         let gate = Arc::new(Barrier::new(2));
         let entered = Arc::new(Semaphore::new(0));
-        let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-            slow_needle: Some("阻塞任务".to_string()),
-            gate: Some(gate.clone()),
-            entered: Some(entered.clone()),
-        });
-        let (brain, channels) = test_stack(&db, llm, "once-capacity");
+        let (brain, channels) = test_stack(&db, GatedLlm::gated("阻塞任务", gate, Some(entered.clone())), "once-capacity");
         let runner = RoutineRunner::new(1);
         let due = Utc::now() + ChronoDuration::minutes(16);
         let handles = runner.start_due(&db, &brain, &channels, due).await;
-        assert_eq!(
-            handles.len(),
-            1,
-            "only a run with capacity may own a period"
-        );
-        assert!(
-            runner
-                .start_due(&db, &brain, &channels, due)
-                .await
-                .is_empty()
-        );
-        tokio::time::timeout(Duration::from_secs(10), entered.acquire())
-            .await
-            .unwrap()
-            .unwrap()
-            .forget();
+        assert_eq!(handles.len(), 1, "only a run with capacity may own a period");
+        assert!(runner.start_due(&db, &brain, &channels, due).await.is_empty());
+        wait_entered(&entered).await;
 
         let recovered = db.recover_stale_routine_claims(due).unwrap();
         assert_eq!(recovered.len(), 1, "only the admitted attempt is unknown");
@@ -804,14 +557,12 @@ mod tests {
         for routine in &routines {
             let row = db.get_routine(&routine.id).unwrap().unwrap();
             if row.id == interrupted {
-                assert!(!row.enabled);
-                assert_eq!(row.last_status, "unknown");
+                assert!(!row.enabled && row.last_status == "unknown");
             } else {
                 assert!(row.enabled, "a waiting once was never attempted");
                 assert_eq!(row.next_run_at, routine.next_run_at);
                 assert_eq!(row.last_status, "idle");
-                assert!(row.last_run_at.is_none());
-                assert!(row.claim_token.is_none());
+                assert!(row.last_run_at.is_none() && row.claim_token.is_none());
             }
         }
         // Abort the blocked attempt, as process shutdown would do.
@@ -819,12 +570,7 @@ mod tests {
             handle.abort();
             let _ = handle.await;
         }
-        let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-            slow_needle: None,
-            gate: None,
-            entered: None,
-        });
-        let (brain, channels) = test_stack(&db, llm, "once-drain");
+        let (brain, channels) = test_stack(&db, GatedLlm::fast(), "once-drain");
         for _ in 0..2 {
             let handles = runner.start_due(&db, &brain, &channels, due).await;
             assert_eq!(handles.len(), 1, "the next waiting routine gets capacity");
@@ -832,28 +578,12 @@ mod tests {
                 handle.await.unwrap();
             }
         }
-        assert!(
-            runner
-                .start_due(&db, &brain, &channels, due)
-                .await
-                .is_empty()
-        );
+        assert!(runner.start_due(&db, &brain, &channels, due).await.is_empty());
         for routine in routines {
             let row = db.get_routine(&routine.id).unwrap().unwrap();
-            assert!(!row.enabled);
-            assert!(row.claim_token.is_none());
-            assert_eq!(
-                db.list_messages(&row.conversation_id, 10).unwrap().len(),
-                usize::from(row.id != interrupted)
-            );
-            assert_eq!(
-                row.last_status,
-                if row.id == interrupted {
-                    "unknown"
-                } else {
-                    "ok"
-                }
-            );
+            assert!(!row.enabled && row.claim_token.is_none());
+            assert_eq!(db.list_messages(&row.conversation_id, 10).unwrap().len(), usize::from(row.id != interrupted));
+            assert_eq!(row.last_status, if row.id == interrupted { "unknown" } else { "ok" });
         }
     }
 
@@ -861,32 +591,14 @@ mod tests {
     async fn scheduled_snapshots_invalidated_before_start_produce_no_message() {
         for edit in [false, true] {
             let db = Db::open_in_memory().unwrap();
-            let conv = db.create_web_conversation(Some("启动前变更")).unwrap();
-            let routine = db
-                .create_routine(&routine_request(
-                    &conv.id,
-                    RoutineScheduleKind::Once,
-                    "+15m",
-                    "旧任务",
-                ))
-                .unwrap();
+            let (conv, routine) = seed_web_routine(&db, "启动前变更", RoutineScheduleKind::Once, "+15m", "旧任务");
             let due = Utc::now() + ChronoDuration::minutes(16);
-            let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-                slow_needle: None,
-                gate: None,
-                entered: None,
-            });
-            let (brain, channels) = test_stack(&db, llm, "invalidated-start");
-            let runner = RoutineRunner::new(1);
-            let handles = runner.start_due(&db, &brain, &channels, due).await;
+            let (brain, channels) = test_stack(&db, GatedLlm::fast(), "invalidated-start");
+            let handles = RoutineRunner::new(1).start_due(&db, &brain, &channels, due).await;
             assert_eq!(handles.len(), 1);
             // This current-thread runtime cannot poll the spawned task until we yield below.
             let current = if edit {
-                db.update_routine(
-                    &routine.id,
-                    &routine_request(&conv.id, RoutineScheduleKind::Interval, "120", "新任务"),
-                )
-                .unwrap()
+                db.update_routine(&routine.id, &routine_request(&conv.id, RoutineScheduleKind::Interval, "120", "新任务")).unwrap()
             } else {
                 db.toggle_routine(&routine.id, false).unwrap()
             };
@@ -895,9 +607,7 @@ mod tests {
             }
             assert!(db.list_messages(&conv.id, 10).unwrap().is_empty());
             let after = db.get_routine(&routine.id).unwrap().unwrap();
-            assert_eq!(after.run_version, current.run_version);
-            assert_eq!(after.enabled, current.enabled);
-            assert_eq!(after.next_run_at, current.next_run_at);
+            assert_plan_unchanged(&after, &current, "invalidated-before-start");
             assert_eq!(after.last_status, "idle");
         }
     }
@@ -906,38 +616,16 @@ mod tests {
     async fn an_already_started_run_keeps_its_message_but_cannot_overwrite_a_new_plan() {
         for edit in [false, true] {
             let db = Db::open_in_memory().unwrap();
-            let conv = db.create_web_conversation(Some("执行中变更")).unwrap();
-            let routine = db
-                .create_routine(&routine_request(
-                    &conv.id,
-                    RoutineScheduleKind::Once,
-                    "+15m",
-                    "阻塞任务",
-                ))
-                .unwrap();
+            let (conv, routine) = seed_web_routine(&db, "执行中变更", RoutineScheduleKind::Once, "+15m", "阻塞任务");
             let entered = Arc::new(Semaphore::new(0));
             let gate = Arc::new(Barrier::new(2));
-            let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-                slow_needle: Some("阻塞任务".to_string()),
-                gate: Some(gate.clone()),
-                entered: Some(entered.clone()),
-            });
-            let (brain, channels) = test_stack(&db, llm, "invalidated-running");
-            let runner = RoutineRunner::new(1);
+            let (brain, channels) = test_stack(&db, GatedLlm::gated("阻塞任务", gate.clone(), Some(entered.clone())), "invalidated-running");
             let due = Utc::now() + ChronoDuration::minutes(16);
-            let handles = runner.start_due(&db, &brain, &channels, due).await;
+            let handles = RoutineRunner::new(1).start_due(&db, &brain, &channels, due).await;
             assert_eq!(handles.len(), 1);
-            tokio::time::timeout(Duration::from_secs(10), entered.acquire())
-                .await
-                .unwrap()
-                .unwrap()
-                .forget();
+            wait_entered(&entered).await;
             let current = if edit {
-                db.update_routine(
-                    &routine.id,
-                    &routine_request(&conv.id, RoutineScheduleKind::Interval, "120", "新任务"),
-                )
-                .unwrap()
+                db.update_routine(&routine.id, &routine_request(&conv.id, RoutineScheduleKind::Interval, "120", "新任务")).unwrap()
             } else {
                 db.toggle_routine(&routine.id, false).unwrap()
             };
@@ -945,20 +633,11 @@ mod tests {
             for handle in handles {
                 handle.await.unwrap();
             }
-            assert_eq!(
-                db.list_messages(&conv.id, 10).unwrap().len(),
-                1,
-                "effects of an already started attempt stay real"
-            );
+            assert_eq!(db.list_messages(&conv.id, 10).unwrap().len(), 1, "effects of an already started attempt stay real");
             let after = db.get_routine(&routine.id).unwrap().unwrap();
-            assert_eq!(after.run_version, current.run_version);
-            assert_eq!(after.enabled, current.enabled);
-            assert_eq!(after.next_run_at, current.next_run_at);
+            assert_plan_unchanged(&after, &current, "invalidated-running");
             assert_eq!(after.schedule_spec, current.schedule_spec);
             assert_eq!(after.prompt, current.prompt);
-            assert_eq!(after.last_status, current.last_status);
-            assert_eq!(after.last_run_at, current.last_run_at);
-            assert_eq!(after.last_error, current.last_error);
             assert!(after.claim_token.is_none());
         }
     }
@@ -967,29 +646,15 @@ mod tests {
     async fn two_concurrent_scheduler_ticks_advance_a_routine_once() {
         let path = temp_db_path("routine-ticks");
         let setup = Db::open(&path).unwrap();
-        let conv = setup.create_web_conversation(Some("双调度")).unwrap();
-        let routine = setup
-            .create_routine(&routine_request(
-                &conv.id,
-                RoutineScheduleKind::Interval,
-                "30",
-                "提醒我喝水",
-            ))
-            .unwrap();
+        let (conv, routine) = seed_web_routine(&setup, "双调度", RoutineScheduleKind::Interval, "30", "提醒我喝水");
         let due = Utc::now() + ChronoDuration::minutes(31);
 
         // Two scheduler instances, as two processes would run them.
-        let db_a = Db::open(&path).unwrap();
-        let db_b = Db::open(&path).unwrap();
-        let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-            slow_needle: None,
-            gate: None,
-            entered: None,
-        });
+        let (db_a, db_b) = (Db::open(&path).unwrap(), Db::open(&path).unwrap());
+        let llm = GatedLlm::fast();
         let (brain_a, channels_a) = test_stack(&db_a, llm.clone(), "tick-a");
         let (brain_b, channels_b) = test_stack(&db_b, llm, "tick-b");
-        let runner_a = RoutineRunner::new(MAX_CONCURRENT_RUNS);
-        let runner_b = RoutineRunner::new(MAX_CONCURRENT_RUNS);
+        let (runner_a, runner_b) = (RoutineRunner::new(MAX_CONCURRENT_RUNS), RoutineRunner::new(MAX_CONCURRENT_RUNS));
 
         let started = Utc::now();
         let (handles_a, handles_b) = tokio::join!(
@@ -1000,47 +665,19 @@ mod tests {
             handle.await.unwrap();
         }
 
-        assert_eq!(
-            setup.list_messages(&conv.id, 10).unwrap().len(),
-            1,
-            "the formal period is served exactly once"
-        );
+        assert_eq!(setup.list_messages(&conv.id, 10).unwrap().len(), 1, "the formal period is served exactly once");
         let after = setup.get_routine(&routine.id).unwrap().unwrap();
         assert_eq!(after.last_status, "ok");
         assert_eq!(after.run_version, 2, "one winning claim and one completion");
-        // The completion advances one period from the real clock it ran at: anything from one
-        // period after the tick started up to one period after it ended, never two periods.
-        let earliest = compute_next_run_at(
-            RoutineScheduleKind::Interval,
-            "30",
-            started + ChronoDuration::seconds(1),
-        )
-        .unwrap()
-        .unwrap();
-        let latest = compute_next_run_at(
-            RoutineScheduleKind::Interval,
-            "30",
-            Utc::now() + ChronoDuration::seconds(1),
-        )
-        .unwrap()
-        .unwrap();
-        let next = after
-            .next_run_at
-            .expect("a recurring routine keeps a next run");
-        assert!(
-            next >= earliest && next <= latest,
-            "exactly one period was advanced: {next} not in [{earliest}, {latest}]"
-        );
-        drop(channels_a);
-        drop(channels_b);
-        drop(brain_a);
-        drop(brain_b);
-        drop(db_a);
-        drop(db_b);
-        drop(setup);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
-        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+        let earliest = compute_next_run_at(RoutineScheduleKind::Interval, "30", started + ChronoDuration::seconds(1)).unwrap().unwrap();
+        let latest = compute_next_run_at(RoutineScheduleKind::Interval, "30", Utc::now() + ChronoDuration::seconds(1)).unwrap().unwrap();
+        let next = after.next_run_at.expect("a recurring routine keeps a next run");
+        assert!(next >= earliest && next <= latest, "exactly one period was advanced: {next} not in [{earliest}, {latest}]");
+
+        drop((channels_a, channels_b, brain_a, brain_b, db_a, db_b, setup));
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     // ── P1-08: the routine side records the real delivery result ─────────────
@@ -1052,34 +689,18 @@ mod tests {
             .upsert_external_conversation(ChannelKind::Qq, "private:88888", "阿明", false, "阿明")
             .unwrap();
         let routine = db
-            .create_routine(&routine_request(
-                &conv.id,
-                RoutineScheduleKind::Interval,
-                "30",
-                "提醒我喝水",
-            ))
+            .create_routine(&routine_request(&conv.id, RoutineScheduleKind::Interval, "30", "提醒我喝水"))
             .unwrap();
-        let llm: Arc<dyn LlmGateway> = Arc::new(GatedLlm {
-            slow_needle: None,
-            gate: None,
-            entered: None,
-        });
-        let (brain, channels) = test_stack(&db, llm, "external");
+        let (brain, channels) = test_stack(&db, GatedLlm::fast(), "external");
         let due = Utc::now() + ChronoDuration::minutes(31);
         let claimed = db
             .claim_due_routines(due, ChronoDuration::minutes(15), &[], MAX_CONCURRENT_RUNS)
             .unwrap();
         assert_eq!(claimed.len(), 1);
 
-        let msg = execute_and_deliver_routine(
-            &db,
-            &brain,
-            &channels,
-            &claimed[0],
-            RoutineTrigger::Scheduled,
-        )
-        .await
-        .unwrap();
+        let msg = execute_and_deliver_routine(&db, &brain, &channels, &claimed[0], RoutineTrigger::Scheduled)
+            .await
+            .unwrap();
         assert_eq!(msg.delivery_status, Some(DeliveryStatus::Failed));
 
         let stored = db.list_messages(&conv.id, 10).unwrap();
@@ -1088,14 +709,6 @@ mod tests {
 
         let after = db.get_routine(&routine.id).unwrap().unwrap();
         assert_eq!(after.last_status, "error");
-        assert!(
-            after
-                .last_error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("渠道推送失败"),
-            "{:?}",
-            after.last_error
-        );
+        assert!(after.last_error.as_deref().unwrap_or_default().contains("渠道推送失败"), "{:?}", after.last_error);
     }
 }
