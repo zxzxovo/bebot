@@ -13,87 +13,49 @@ import { Textarea } from '@/components/ui/textarea'
 import type { ChatPolicyDto, ChatReplyLengthPreference, ChatReplyMode } from '@/types/domain'
 
 export interface PolicyAdvancedForm {
-  triggerKeywords: string
-  contextHistoryLimit: string
-  replyLength: ChatReplyLengthPreference
-  customInstruction: string
-  allowTools: boolean
-  allowImageGen: boolean
-  allowRoutineTools: boolean
-  enableMemoryDigest: boolean
-  allowCrossChatMemory: boolean
+  triggerKeywords: string; contextHistoryLimit: string; replyLength: ChatReplyLengthPreference
+  customInstruction: string; allowTools: boolean; allowImageGen: boolean; allowRoutineTools: boolean
+  enableMemoryDigest: boolean; allowCrossChatMemory: boolean
 }
 
-const GROUP_REPLY_MODE_OPTIONS: Array<{ value: ChatReplyMode; label: string; hint: string }> = [
+const GROUP_MODES: Array<{ value: ChatReplyMode; label: string; hint: string }> = [
   { value: 'mention_only', label: '仅 @ 或回复', hint: '克制不插话，仅在被点名或回复时发言' },
   { value: 'smart', label: '智能插话', hint: '提到名字、关键词、群梗或开放提问时酌情参与，受冷却约束' },
   { value: 'active', label: '积极参与', hint: '跟随群聊自然搭话，仍遵守冷却、上限与免打扰时段' },
   { value: 'muted', label: '静默旁听', hint: '只记录对话与记忆，不主动发言（包括被 @）' },
 ]
-
-const PRIVATE_REPLY_MODE_OPTIONS: Array<{ value: ChatReplyMode; label: string; hint: string }> = [
+const PRIVATE_MODES: Array<{ value: ChatReplyMode; label: string; hint: string }> = [
   { value: 'active', label: '正常回复', hint: '收到私聊消息时正常回复' },
   { value: 'muted', label: '静默旁听', hint: '只记录消息，不自动回复' },
 ]
 
 interface SoulPolicyDialogProps {
-  editingPolicy: ChatPolicyDto | null
-  policyMode: ChatReplyMode
-  policyCooldown: string
-  policyDailyLimit: string
-  policyQuietEnabled: boolean
-  policyQuietStart: string
-  policyQuietEnd: string
-  policyAdv: PolicyAdvancedForm
-  savingPolicy: boolean
-  onPolicyModeChange: (mode: ChatReplyMode) => void
-  onPolicyCooldownChange: (value: string) => void
-  onPolicyDailyLimitChange: (value: string) => void
-  onPolicyQuietEnabledChange: (enabled: boolean) => void
-  onPolicyQuietStartChange: (value: string) => void
-  onPolicyQuietEndChange: (value: string) => void
-  onPolicyAdvChange: (patch: Partial<PolicyAdvancedForm>) => void
-  onClose: () => void
-  onSave: () => void
+  editingPolicy: ChatPolicyDto | null; policyMode: ChatReplyMode; policyCooldown: string; policyDailyLimit: string
+  policyQuietEnabled: boolean; policyQuietStart: string; policyQuietEnd: string; policyAdv: PolicyAdvancedForm
+  savingPolicy: boolean; onPolicyModeChange: (mode: ChatReplyMode) => void; onPolicyCooldownChange: (v: string) => void
+  onPolicyDailyLimitChange: (v: string) => void; onPolicyQuietEnabledChange: (e: boolean) => void
+  onPolicyQuietStartChange: (v: string) => void; onPolicyQuietEndChange: (v: string) => void
+  onPolicyAdvChange: (patch: Partial<PolicyAdvancedForm>) => void; onClose: () => void; onSave: () => void
 }
 
 export function SoulPolicyDialog({
-  editingPolicy,
-  policyMode,
-  policyCooldown,
-  policyDailyLimit,
-  policyQuietEnabled,
-  policyQuietStart,
-  policyQuietEnd,
-  policyAdv,
-  savingPolicy,
-  onPolicyModeChange,
-  onPolicyCooldownChange,
-  onPolicyDailyLimitChange,
-  onPolicyQuietEnabledChange,
-  onPolicyQuietStartChange,
-  onPolicyQuietEndChange,
-  onPolicyAdvChange,
-  onClose,
-  onSave,
+  editingPolicy, policyMode, policyCooldown, policyDailyLimit, policyQuietEnabled, policyQuietStart, policyQuietEnd,
+  policyAdv, savingPolicy, onPolicyModeChange, onPolicyCooldownChange, onPolicyDailyLimitChange,
+  onPolicyQuietEnabledChange, onPolicyQuietStartChange, onPolicyQuietEndChange, onPolicyAdvChange, onClose, onSave,
 }: SoulPolicyDialogProps) {
-  const modeOptions = editingPolicy?.isGroup ? GROUP_REPLY_MODE_OPTIONS : PRIVATE_REPLY_MODE_OPTIONS
-
+  const modeOptions = editingPolicy?.isGroup ? GROUP_MODES : PRIVATE_MODES
   return (
-    <Dialog open={!!editingPolicy} onOpenChange={(open) => { if (!open) onClose() }}>
+    <Dialog open={!!editingPolicy} onOpenChange={(o) => { if (!o) onClose() }}>
       <DialogContent className="flex max-h-[88vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg">
         <DialogHeader className="border-b border-border-subtle px-6 py-4">
           <div className="flex flex-wrap items-center gap-2 pr-6">
             <DialogTitle>{editingPolicy?.title ?? '聊天策略设置'}</DialogTitle>
-            {editingPolicy && (
-              <>
-                <ChannelTag channel={editingPolicy.channel} />
-                <Badge variant="secondary" className="h-4 rounded px-1.5 text-[10px] font-normal">{editingPolicy.isGroup ? '群聊' : '私聊'}</Badge>
-              </>
-            )}
+            {editingPolicy && <>
+              <ChannelTag channel={editingPolicy.channel} />
+              <Badge variant="secondary" className="h-4 rounded px-1.5 text-[10px] font-normal">{editingPolicy.isGroup ? '群聊' : '私聊'}</Badge>
+            </>}
           </div>
         </DialogHeader>
-
         <div className="flex-1 overflow-y-auto px-6 py-5">
           <FieldGroup className="gap-5">
             <div className="flex flex-col gap-3.5">
@@ -102,22 +64,15 @@ export function SoulPolicyDialog({
                 <FieldLabel>参与模式</FieldLabel>
                 <Select value={policyMode} onValueChange={(v) => onPolicyModeChange(v as ChatReplyMode)}>
                   <SelectTrigger className="bg-background"><SelectValue /></SelectTrigger>
-                  <SelectContent><SelectGroup>{modeOptions.map((opt) => <SelectItem key={opt.value} value={opt.value}>{opt.label}</SelectItem>)}</SelectGroup></SelectContent>
+                  <SelectContent><SelectGroup>{modeOptions.map((o) => <SelectItem key={o.value} value={o.value}>{o.label}</SelectItem>)}</SelectGroup></SelectContent>
                 </Select>
                 <p className="text-xs text-muted-foreground">{modeOptions.find((o) => o.value === policyMode)?.hint}</p>
               </Field>
-
               {editingPolicy?.isGroup && (
                 <>
                   <div className="grid grid-cols-2 gap-3">
-                    <Field>
-                      <FieldLabel htmlFor="cp-cooldown">主动冷却（秒）</FieldLabel>
-                      <Input id="cp-cooldown" type="number" min={0} max={86400} value={policyCooldown} onChange={(e) => onPolicyCooldownChange(e.target.value)} className="bg-background font-mono text-xs" />
-                    </Field>
-                    <Field>
-                      <FieldLabel htmlFor="cp-limit">每日主动上限</FieldLabel>
-                      <Input id="cp-limit" type="number" min={0} max={500} value={policyDailyLimit} onChange={(e) => onPolicyDailyLimitChange(e.target.value)} className="bg-background font-mono text-xs" />
-                    </Field>
+                    <Field><FieldLabel htmlFor="cp-cooldown">主动冷却（秒）</FieldLabel><Input id="cp-cooldown" type="number" min={0} max={86400} value={policyCooldown} onChange={(e) => onPolicyCooldownChange(e.target.value)} className="bg-background font-mono text-xs" /></Field>
+                    <Field><FieldLabel htmlFor="cp-limit">每日主动上限</FieldLabel><Input id="cp-limit" type="number" min={0} max={500} value={policyDailyLimit} onChange={(e) => onPolicyDailyLimitChange(e.target.value)} className="bg-background font-mono text-xs" /></Field>
                   </div>
                   <Field>
                     <div className="flex items-center gap-1"><FieldLabel htmlFor="cp-keywords">触发关键词（可选）</FieldLabel><InfoTip content="在「智能插话」模式下，群消息命中这些词时会提高搭话意愿，多个关键词用逗号分隔。" /></div>
@@ -125,7 +80,6 @@ export function SoulPolicyDialog({
                   </Field>
                 </>
               )}
-
               <div className="flex flex-col gap-2.5">
                 <div className="flex items-center justify-between"><span className="text-xs font-medium text-foreground">专属免打扰时段</span><Switch checked={policyQuietEnabled} onCheckedChange={onPolicyQuietEnabledChange} /></div>
                 {policyQuietEnabled && (
@@ -146,15 +100,7 @@ export function SoulPolicyDialog({
                 <Field>
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1"><FieldLabel htmlFor="cp-history">上下文条数</FieldLabel><InfoTip content="0 表示沿用全局的「消息上下文控制」，填 4–80 则本会话只用这个条数。" /></div>
-                    <Button
-                      variant="ghost"
-                      size="xs"
-                      className="text-muted-foreground"
-                      disabled={policyAdv.contextHistoryLimit === '0'}
-                      onClick={() => onPolicyAdvChange({ contextHistoryLimit: '0' })}
-                    >
-                      沿用全局
-                    </Button>
+                    <Button variant="ghost" size="xs" className="text-muted-foreground" disabled={policyAdv.contextHistoryLimit === '0'} onClick={() => onPolicyAdvChange({ contextHistoryLimit: '0' })}>沿用全局</Button>
                   </div>
                   <Input id="cp-history" type="number" min={0} max={80} value={policyAdv.contextHistoryLimit} onChange={(e) => onPolicyAdvChange({ contextHistoryLimit: e.target.value })} className="bg-background font-mono text-xs" />
                   <p className="text-xs text-muted-foreground">{policyAdv.contextHistoryLimit === '0' ? '跟随全局设置' : '本会话独立覆盖'}</p>
@@ -200,7 +146,6 @@ export function SoulPolicyDialog({
             </div>
           </FieldGroup>
         </div>
-
         <DialogFooter className="mx-0 mb-0 shrink-0 border-t border-border-subtle px-6 py-3.5">
           <Button variant="outline" onClick={onClose}>取消</Button>
           <Button disabled={savingPolicy} onClick={onSave}>{savingPolicy ? '保存中…' : '保存'}</Button>

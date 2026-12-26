@@ -8,14 +8,9 @@ import {
   workspaceReaders,
   type ResourceFailure,
 } from '@/lib/workspaceLoad'
-import type {
-  AppStateController,
-  WorkspaceController,
-} from './types'
+import type { AppStateController } from './types'
 
-export function useWorkspaceController(
-  state: AppStateController
-): WorkspaceController {
+export function useWorkspaceController(state: AppStateController) {
   const { authStatus, applyResource, setAuthStatus, refs } = state
 
   const onResourceFailure = useCallback(

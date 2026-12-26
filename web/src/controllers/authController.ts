@@ -1,8 +1,8 @@
 import { useCallback, useEffect } from 'react'
 import { api } from '@/lib/api'
-import type { AuthController, AppStateController } from './types'
+import type { AppStateController } from './types'
 
-export function useAuthController(state: AppStateController): AuthController {
+export function useAuthController(state: AppStateController) {
   const { setAuthStatus } = state
 
   useEffect(() => {

@@ -1,124 +1,60 @@
-import type { ChatMessageDto } from '@/types/generated/ChatMessageDto'
+import type { ChatMessageDto } from '@/types/domain'
 
-/** Id prefix for the optimistic user bubble shown before the server confirms it. */
 export const OPTIMISTIC_ID_PREFIX = 'temp-'
-
-export function isOptimisticMessageId(id: string): boolean {
-  return id.startsWith(OPTIMISTIC_ID_PREFIX)
-}
+export const isOptimisticMessageId = (id: string) => id.startsWith(OPTIMISTIC_ID_PREFIX)
+export interface HistoryGap { afterId: string; beforeId: string }
 
 function dedupeById(list: readonly ChatMessageDto[]): ChatMessageDto[] {
   const seen = new Set<string>()
-  const out: ChatMessageDto[] = []
-  for (const msg of list) {
-    if (seen.has(msg.id)) continue
-    seen.add(msg.id)
-    out.push(msg)
-  }
-  return out
+  return list.filter((m) => !seen.has(m.id) && (seen.add(m.id), true))
 }
 
-export function mergeServerMessages(
-  current: readonly ChatMessageDto[],
-  server: readonly ChatMessageDto[],
-  keepHistory = false
-): ChatMessageDto[] {
-  if (server.length === 0) return [...current]
+export function mergeServerMessages(current: readonly ChatMessageDto[], server: readonly ChatMessageDto[], keepHistory = false): ChatMessageDto[] {
+  if (!server.length) return [...current]
   const latest = dedupeById(server)
-  const ids = new Set(latest.map((msg) => msg.id))
-  const firstSharedIndex = current.findIndex((msg) => ids.has(msg.id))
-  const lastSharedIndex = current.findLastIndex((msg) => ids.has(msg.id))
-  const prefix = keepHistory
-    ? current.slice(0, firstSharedIndex < 0 ? current.length : firstSharedIndex)
-        .filter((msg) => !isOptimisticMessageId(msg.id))
-    : []
-  const suffix = current.filter((msg, index) =>
-    !ids.has(msg.id) && (
-      isOptimisticMessageId(msg.id) || (index > lastSharedIndex && (!keepHistory || lastSharedIndex >= 0))
-    )
-  )
+  const ids = new Set(latest.map((m) => m.id))
+  const firstIdx = current.findIndex((m) => ids.has(m.id))
+  const lastIdx = current.findLastIndex((m) => ids.has(m.id))
+  const prefix = keepHistory ? current.slice(0, firstIdx < 0 ? current.length : firstIdx).filter((m) => !isOptimisticMessageId(m.id)) : []
+  const suffix = current.filter((m, i) => !ids.has(m.id) && (isOptimisticMessageId(m.id) || (i > lastIdx && (!keepHistory || lastIdx >= 0))))
   return [...prefix, ...latest, ...suffix]
 }
 
-export interface HistoryGap {
-  afterId: string
-  beforeId: string
-}
-
-// IDs are opaque and timestamps can tie. Only an overlapping server page proves continuity.
-export function findHistoryGap(
-  previous: readonly string[],
-  latest: readonly ChatMessageDto[]
-): HistoryGap | undefined {
+export function findHistoryGap(previous: readonly string[], latest: readonly ChatMessageDto[]): HistoryGap | undefined {
   const afterId = previous.at(-1)
   const beforeId = latest[0]?.id
   const ids = new Set(previous)
-  if (afterId && beforeId && !latest.some((msg) => ids.has(msg.id))) {
-    return { afterId, beforeId }
-  }
+  if (afterId && beforeId && !latest.some((m) => ids.has(m.id))) return { afterId, beforeId }
 }
 
-export function fillHistoryGap(
-  current: readonly ChatMessageDto[],
-  older: readonly ChatMessageDto[],
-  gap: HistoryGap
-): ChatMessageDto[] {
-  const anchor = current.findIndex((msg) => msg.id === gap.beforeId)
+export function fillHistoryGap(current: readonly ChatMessageDto[], older: readonly ChatMessageDto[], gap: HistoryGap): ChatMessageDto[] {
+  const anchor = current.findIndex((m) => m.id === gap.beforeId)
   if (anchor < 0) return [...current]
-  const boundary = older.findIndex((msg) => msg.id === gap.afterId)
-  const bridge = dedupeById(older.slice(boundary + 1))
-  const bridgeIds = new Set(bridge.map((msg) => msg.id))
+  const bridge = dedupeById(older.slice(older.findIndex((m) => m.id === gap.afterId) + 1))
+  const bridgeIds = new Set(bridge.map((m) => m.id))
   const tail = current.slice(anchor)
-  const tailIds = new Set(tail.map((msg) => msg.id))
-  return [
-    ...current.slice(0, anchor).filter((msg) => !bridgeIds.has(msg.id)),
-    ...bridge.filter((msg) => !tailIds.has(msg.id)),
-    ...tail,
-  ]
+  const tailIds = new Set(tail.map((m) => m.id))
+  return [...current.slice(0, anchor).filter((m) => !bridgeIds.has(m.id)), ...bridge.filter((m) => !tailIds.has(m.id)), ...tail]
 }
 
-export function prependOlderMessages(
-  current: readonly ChatMessageDto[],
-  older: readonly ChatMessageDto[]
-): ChatMessageDto[] {
-  const ids = new Set(current.map((msg) => msg.id))
-  return [...dedupeById(older).filter((msg) => !ids.has(msg.id)), ...current]
+export function prependOlderMessages(current: readonly ChatMessageDto[], older: readonly ChatMessageDto[]): ChatMessageDto[] {
+  const ids = new Set(current.map((m) => m.id))
+  return [...dedupeById(older).filter((m) => !ids.has(m.id)), ...current]
 }
 
-/** Removes the temporary row owned by the completed request. */
-export function dropOptimisticMessage(
-  messages: readonly ChatMessageDto[],
-  optimisticId: string
-): ChatMessageDto[] {
-  return messages.filter((msg) => msg.id !== optimisticId)
+export const dropOptimisticMessage = (messages: readonly ChatMessageDto[], optimisticId: string) =>
+  messages.filter((m) => m.id !== optimisticId)
+
+export function upsertMessage(messages: readonly ChatMessageDto[], message: ChatMessageDto): ChatMessageDto[] {
+  const idx = messages.findIndex((m) => m.id === message.id)
+  if (idx === -1) return [...messages, message]
+  const next = [...messages]; next[idx] = message; return next
 }
 
-/** Appends the message, or replaces the row with the same id so nothing is duplicated. */
-export function upsertMessage(
-  messages: readonly ChatMessageDto[],
-  message: ChatMessageDto
-): ChatMessageDto[] {
-  const index = messages.findIndex((msg) => msg.id === message.id)
-  if (index === -1) return [...messages, message]
-  const next = [...messages]
-  next[index] = message
-  return next
-}
-
-/**
- * Swaps the optimistic bubble for the persisted receipt, keeping the bubble's position
- * and removing any other copy of the receipt.
- */
-export function replaceOptimisticMessage(
-  messages: readonly ChatMessageDto[],
-  optimisticId: string,
-  persisted: ChatMessageDto
-): ChatMessageDto[] {
-  const index = messages.findIndex((msg) => msg.id === optimisticId)
-  const next = messages.filter(
-    (msg) => msg.id !== optimisticId && msg.id !== persisted.id
-  )
-  if (index === -1) return [...next, persisted]
-  next.splice(Math.min(index, next.length), 0, persisted)
+export function replaceOptimisticMessage(messages: readonly ChatMessageDto[], optimisticId: string, persisted: ChatMessageDto): ChatMessageDto[] {
+  const idx = messages.findIndex((m) => m.id === optimisticId)
+  const next = messages.filter((m) => m.id !== optimisticId && m.id !== persisted.id)
+  if (idx === -1) return [...next, persisted]
+  next.splice(Math.min(idx, next.length), 0, persisted)
   return next
 }

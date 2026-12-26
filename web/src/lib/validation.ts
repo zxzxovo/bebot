@@ -1,7 +1,5 @@
-/** Error thrown when a payload does not match the generated DTO contract. */
 export class ValidationError extends Error {
   path: string
-
   constructor(path: string, message: string) {
     super(`${path} ${message}`)
     this.name = 'ValidationError'
@@ -10,72 +8,17 @@ export class ValidationError extends Error {
 }
 
 export type Validator<T> = (value: unknown, path: string) => T
-
-export function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-export function expectRecord(
-  value: unknown,
-  path: string
-): Record<string, unknown> {
-  if (!isRecord(value)) throw new ValidationError(path, '应为对象')
-  return value
-}
-
-export function expectString(value: unknown, path: string): string {
-  if (typeof value !== 'string') throw new ValidationError(path, '应为字符串')
-  return value
-}
-
-export function expectNullableString(
-  value: unknown,
-  path: string
-): string | null {
-  if (value === null) return null
-  return expectString(value, path)
-}
-
-export function expectNumber(value: unknown, path: string): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new ValidationError(path, '应为有限数字')
-  }
-  return value
-}
-
-function expectArray(value: unknown, path: string): unknown[] {
-  if (!Array.isArray(value)) throw new ValidationError(path, '应为数组')
-  return value
-}
-
-export function expectEnum<T extends string>(
-  value: unknown,
-  allowed: readonly T[],
-  path: string
-): T {
-  for (const candidate of allowed) {
-    if (value === candidate) return candidate
-  }
+export const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+export const expectRecord = (v: unknown, path: string) => { if (!isRecord(v)) throw new ValidationError(path, '应为对象'); return v }
+export const expectString = (v: unknown, path: string) => { if (typeof v !== 'string') throw new ValidationError(path, '应为字符串'); return v }
+export const expectNullableString = (v: unknown, path: string) => (v === null ? null : expectString(v, path))
+export const expectNumber = (v: unknown, path: string) => { if (typeof v !== 'number' || !Number.isFinite(v)) throw new ValidationError(path, '应为有限数字'); return v }
+export const expectEnum = <T extends string>(v: unknown, allowed: readonly T[], path: string): T => {
+  for (const c of allowed) if (v === c) return c
   throw new ValidationError(path, `应为 ${allowed.join(' / ')} 之一`)
 }
-
-/** Parses an array whose items each follow `parseItem`. */
-export function expectList<T>(
-  value: unknown,
-  path: string,
-  parseItem: Validator<T>
-): T[] {
-  return expectArray(value, path).map((item, index) =>
-    parseItem(item, `${path}[${index}]`)
-  )
+export const expectList = <T>(v: unknown, path: string, parseItem: Validator<T>): T[] => {
+  if (!Array.isArray(v)) throw new ValidationError(path, '应为数组')
+  return v.map((item, i) => parseItem(item, `${path}[${i}]`))
 }
-
-/** Parses an object-or-null field; a missing field is still a contract violation. */
-export function expectNullable<T>(
-  value: unknown,
-  path: string,
-  parse: Validator<T>
-): T | null {
-  if (value === null) return null
-  return parse(value, path)
-}
+export const expectNullable = <T>(v: unknown, path: string, parse: Validator<T>): T | null => (v === null ? null : parse(v, path))
