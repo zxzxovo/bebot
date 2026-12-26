@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use uuid::Uuid;
 
 use crate::db::cache::ChatPolicyCacheKey;
-use crate::db::{Db, format_display_time, now_iso};
+use crate::db::{Db, format_display_time, now_iso, query_opt, query_vec};
 use crate::error::{AppError, AppResult};
 use crate::types::{
     AddChatAccessEntryRequest, AttachmentDto, ChannelKind, ChatAccessEntryDto, ChatAccessMode,
@@ -478,7 +478,8 @@ impl Db {
         list_mode: ChatListMode,
     ) -> AppResult<Vec<ChatAccessEntryDto>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            query_vec(
+                conn,
                 "SELECT a.id, a.list_mode, a.channel, a.external_id, a.is_group,
                         COALESCE(NULLIF(trim(a.label), ''), c.title, a.external_id),
                         a.created_at
@@ -487,27 +488,19 @@ impl Db {
                    ON c.channel = a.channel AND lower(c.external_id) = lower(a.external_id)
                  WHERE a.list_mode = ?1
                  ORDER BY a.created_at DESC",
-            )?;
-            let rows = stmt.query_map(params![list_mode.as_str()], |r| {
-                let lm: String = r.get(1)?;
-                let ch: String = r.get(2)?;
-                let is_group_int: i64 = r.get(4)?;
-                let created_raw: String = r.get(6)?;
-                Ok(ChatAccessEntryDto {
-                    id: r.get(0)?,
-                    list_mode: ChatListMode::from_db(&lm),
-                    channel: ChannelKind::from_db(&ch),
-                    external_id: r.get(3)?,
-                    is_group: is_group_int != 0,
-                    label: r.get(5)?,
-                    created_at: format_display_time(&created_raw),
-                })
-            })?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
-            Ok(out)
+                params![list_mode.as_str()],
+                |r| {
+                    Ok(ChatAccessEntryDto {
+                        id: r.get(0)?,
+                        list_mode: ChatListMode::from_db(&r.get::<_, String>(1)?),
+                        channel: ChannelKind::from_db(&r.get::<_, String>(2)?),
+                        external_id: r.get(3)?,
+                        is_group: r.get::<_, i64>(4)? != 0,
+                        label: r.get(5)?,
+                        created_at: format_display_time(&r.get::<_, String>(6)?),
+                    })
+                },
+            )
         })
     }
 
@@ -585,37 +578,27 @@ impl Db {
 
     fn list_auto_chat_policies(&self) -> AppResult<Vec<ChatPolicyDto>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "SELECT c.id, c.channel, c.external_id, c.is_group, c.title,
-                        cp.reply_mode,
-                        COALESCE(cp.cooldown_seconds, 120),
-                        COALESCE(cp.daily_proactive_limit, 20),
-                        cp.quiet_hours_start,
-                        cp.quiet_hours_end,
-                        COALESCE(cp.trigger_keywords, ''),
-                        COALESCE(cp.context_history_limit, {CONTEXT_HISTORY_LIMIT_INHERIT}),
-                        COALESCE(cp.reply_length, 'global'),
-                        COALESCE(cp.custom_instruction, ''),
-                        COALESCE(cp.allow_tools, 1),
-                        COALESCE(cp.allow_image_gen, 1),
-                        COALESCE(cp.allow_routine_tools, 1),
-                        COALESCE(cp.enable_memory_digest, 1),
-                        COALESCE(cp.allow_cross_chat_memory, 1),
-                        COALESCE(cp.updated_at, c.updated_at)
-                 FROM conversations c
-                 LEFT JOIN chat_policies cp
-                   ON cp.channel = c.channel AND lower(cp.external_id) = lower(c.external_id)
-                 WHERE c.channel IN ('telegram', 'qq')
-                   AND c.external_id IS NOT NULL
-                   AND trim(c.external_id) <> ''
-                 ORDER BY c.updated_at DESC"
-            ))?;
-            let rows = stmt.query_map([], map_chat_policy_row)?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
-            Ok(out)
+            query_vec(
+                conn,
+                &format!(
+                    "SELECT c.id, c.channel, c.external_id, c.is_group, c.title,
+                            cp.reply_mode, COALESCE(cp.cooldown_seconds, 120),
+                            COALESCE(cp.daily_proactive_limit, 20), cp.quiet_hours_start,
+                            cp.quiet_hours_end, COALESCE(cp.trigger_keywords, ''),
+                            COALESCE(cp.context_history_limit, {CONTEXT_HISTORY_LIMIT_INHERIT}),
+                            COALESCE(cp.reply_length, 'global'), COALESCE(cp.custom_instruction, ''),
+                            COALESCE(cp.allow_tools, 1), COALESCE(cp.allow_image_gen, 1),
+                            COALESCE(cp.allow_routine_tools, 1), COALESCE(cp.enable_memory_digest, 1),
+                            COALESCE(cp.allow_cross_chat_memory, 1), COALESCE(cp.updated_at, c.updated_at)
+                     FROM conversations c
+                     LEFT JOIN chat_policies cp
+                       ON cp.channel = c.channel AND lower(cp.external_id) = lower(c.external_id)
+                     WHERE c.channel IN ('telegram', 'qq') AND c.external_id IS NOT NULL AND trim(c.external_id) <> ''
+                     ORDER BY c.updated_at DESC"
+                ),
+                [],
+                map_chat_policy_row,
+            )
         })
     }
 
@@ -1400,50 +1383,44 @@ impl Db {
 
     pub fn list_routines(&self) -> AppResult<Vec<RoutineRecord>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "{ROUTINE_SELECT}
-                 ORDER BY r.enabled DESC, COALESCE(r.next_run_at, '9999') ASC, r.created_at DESC"
-            ))?;
-            let rows = stmt.query_map([], map_routine_row)?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
-            Ok(out)
+            query_vec(
+                conn,
+                &format!(
+                    "{ROUTINE_SELECT}
+                     ORDER BY r.enabled DESC, COALESCE(r.next_run_at, '9999') ASC, r.created_at DESC"
+                ),
+                [],
+                map_routine_row,
+            )
         })
     }
 
-    /// Routines owned by one conversation, same order as the global list. Chat-side tools
-    /// read this so another conversation's schedules never reach the model.
     pub fn list_routines_in_conversation(
         &self,
         conversation_id: &str,
     ) -> AppResult<Vec<RoutineRecord>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(&format!(
-                "{ROUTINE_SELECT}
-                 WHERE r.conversation_id = ?1
-                 ORDER BY r.enabled DESC, COALESCE(r.next_run_at, '9999') ASC, r.created_at DESC"
-            ))?;
-            let rows = stmt.query_map(params![conversation_id], map_routine_row)?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
-            Ok(out)
+            query_vec(
+                conn,
+                &format!(
+                    "{ROUTINE_SELECT}
+                     WHERE r.conversation_id = ?1
+                     ORDER BY r.enabled DESC, COALESCE(r.next_run_at, '9999') ASC, r.created_at DESC"
+                ),
+                params![conversation_id],
+                map_routine_row,
+            )
         })
     }
 
     pub fn get_routine(&self, id: &str) -> AppResult<Option<RoutineRecord>> {
         self.with_conn(|conn| {
-            let row = conn
-                .query_row(
-                    &format!("{ROUTINE_SELECT} WHERE r.id = ?1"),
-                    params![id],
-                    map_routine_row,
-                )
-                .optional()?;
-            Ok(row)
+            query_opt(
+                conn,
+                &format!("{ROUTINE_SELECT} WHERE r.id = ?1"),
+                params![id],
+                map_routine_row,
+            )
         })
     }
 

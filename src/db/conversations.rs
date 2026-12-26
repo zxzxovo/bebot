@@ -6,7 +6,7 @@ use chrono::{Local, Utc};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
-use super::{Db, format_display_time, format_display_time_with_today, now_iso};
+use super::{Db, format_display_time, format_display_time_with_today, now_iso, parse_json_or_default, query_opt, query_vec};
 use crate::core::media::{MEDIA_URL_PREFIX, local_media_names, media_reference_name};
 use crate::error::{AppError, AppResult};
 use crate::types::{
@@ -82,70 +82,48 @@ pub struct RelatedMemoryIds {
     pub episode_ids: Vec<String>,
 }
 
+fn conversation_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConversationRecord> {
+    let channel_str: String = row.get(1)?;
+    let participants_json: String = row.get(6)?;
+    Ok(ConversationRecord {
+        id: row.get(0)?,
+        channel: ChannelKind::from_db(&channel_str),
+        channel_account_id: row.get(2)?,
+        external_id: row.get(3)?,
+        title: row.get(4)?,
+        is_group: row.get::<_, i64>(5)? != 0,
+        participants: parse_json_or_default(&participants_json),
+        last_message_preview: row.get(7)?,
+        updated_at: row.get(8)?,
+    })
+}
+
+const CONVERSATION_SELECT: &str = "SELECT id, channel, channel_account_id, external_id, title, is_group,
+        participants_json, last_message_preview, updated_at
+ FROM conversations";
+
 impl Db {
     // ── Conversations & Messages ─────────────────────────────────────────────
 
     pub fn list_conversations(&self) -> AppResult<Vec<ConversationRecord>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT id, channel, channel_account_id, external_id, title, is_group,
-                        participants_json, last_message_preview, updated_at
-                 FROM conversations
-                 ORDER BY updated_at DESC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                let channel_str: String = row.get(1)?;
-                let is_group_int: i64 = row.get(5)?;
-                let participants_json: String = row.get(6)?;
-                let participants: Vec<String> =
-                    serde_json::from_str(&participants_json).unwrap_or_default();
-                Ok(ConversationRecord {
-                    id: row.get(0)?,
-                    channel: ChannelKind::from_db(&channel_str),
-                    channel_account_id: row.get(2)?,
-                    external_id: row.get(3)?,
-                    title: row.get(4)?,
-                    is_group: is_group_int != 0,
-                    participants,
-                    last_message_preview: row.get(7)?,
-                    updated_at: row.get(8)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
-            Ok(out)
+            query_vec(
+                conn,
+                &format!("{CONVERSATION_SELECT} ORDER BY updated_at DESC"),
+                [],
+                conversation_from_row,
+            )
         })
     }
 
     pub fn get_conversation(&self, id: &str) -> AppResult<Option<ConversationRecord>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare_cached(
-                "SELECT id, channel, channel_account_id, external_id, title, is_group,
-                        participants_json, last_message_preview, updated_at
-                 FROM conversations WHERE id = ?1",
-            )?;
-            stmt.query_row(params![id], |row| {
-                let channel_str: String = row.get(1)?;
-                let is_group_int: i64 = row.get(5)?;
-                let participants_json: String = row.get(6)?;
-                let participants: Vec<String> =
-                    serde_json::from_str(&participants_json).unwrap_or_default();
-                Ok(ConversationRecord {
-                    id: row.get(0)?,
-                    channel: ChannelKind::from_db(&channel_str),
-                    channel_account_id: row.get(2)?,
-                    external_id: row.get(3)?,
-                    title: row.get(4)?,
-                    is_group: is_group_int != 0,
-                    participants,
-                    last_message_preview: row.get(7)?,
-                    updated_at: row.get(8)?,
-                })
-            })
-            .optional()
-            .map_err(Into::into)
+            query_opt(
+                conn,
+                &format!("{CONVERSATION_SELECT} WHERE id = ?1"),
+                params![id],
+                conversation_from_row,
+            )
         })
     }
 

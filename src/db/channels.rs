@@ -1,7 +1,7 @@
 use rusqlite::params;
 use uuid::Uuid;
 
-use super::{Db, now_iso};
+use super::{Db, now_iso, query_vec};
 use crate::error::{AppError, AppResult};
 use crate::types::{ChannelDto, ChannelKind, mask_secret};
 
@@ -50,51 +50,43 @@ impl Db {
 
     pub fn list_channels(&self) -> AppResult<Vec<ChannelRecord>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            query_vec(
+                conn,
                 "SELECT id, kind, name, enabled, status, account_label, summary,
                         secret_or_endpoint, secondary_label, secondary_value, proxy_url, last_error
                  FROM channels
                  ORDER BY CASE kind WHEN 'web' THEN 1 WHEN 'telegram' THEN 2 ELSE 3 END, id ASC",
-            )?;
-            let rows = stmt.query_map([], |row| {
-                let kind_str: String = row.get(1)?;
-                let enabled_int: i64 = row.get(3)?;
-                Ok(ChannelRecord {
-                    id: row.get(0)?,
-                    kind: ChannelKind::from_db(&kind_str),
-                    name: row.get(2)?,
-                    enabled: enabled_int != 0,
-                    status: row.get(4)?,
-                    account_label: row.get(5)?,
-                    summary: row.get(6)?,
-                    secret_or_endpoint: row.get(7)?,
-                    secondary_label: row.get(8)?,
-                    secondary_value: row.get(9)?,
-                    proxy_url: row.get(10)?,
-                    last_error: row.get(11)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for item in rows {
-                out.push(item?);
-            }
-            Ok(out)
+                [],
+                |row| {
+                    Ok(ChannelRecord {
+                        id: row.get(0)?,
+                        kind: ChannelKind::from_db(&row.get::<_, String>(1)?),
+                        name: row.get(2)?,
+                        enabled: row.get::<_, i64>(3)? != 0,
+                        status: row.get(4)?,
+                        account_label: row.get(5)?,
+                        summary: row.get(6)?,
+                        secret_or_endpoint: row.get(7)?,
+                        secondary_label: row.get(8)?,
+                        secondary_value: row.get(9)?,
+                        proxy_url: row.get(10)?,
+                        last_error: row.get(11)?,
+                    })
+                },
+            )
         })
     }
 
     pub fn get_channel(&self, id: &str) -> AppResult<Option<ChannelRecord>> {
-        let all = self.list_channels()?;
-        Ok(all.into_iter().find(|c| c.id == id))
+        Ok(self.list_channels()?.into_iter().find(|c| c.id == id))
     }
 
     pub fn list_channels_by_kind(&self, kind: ChannelKind) -> AppResult<Vec<ChannelRecord>> {
-        let all = self.list_channels()?;
-        Ok(all.into_iter().filter(|c| c.kind == kind).collect())
+        Ok(self.list_channels()?.into_iter().filter(|c| c.kind == kind).collect())
     }
 
     pub fn get_channel_by_kind(&self, kind: ChannelKind) -> AppResult<Option<ChannelRecord>> {
-        let all = self.list_channels()?;
-        Ok(all.into_iter().find(|c| c.kind == kind))
+        Ok(self.list_channels()?.into_iter().find(|c| c.kind == kind))
     }
 
     pub fn create_channel(
@@ -209,34 +201,15 @@ impl Db {
                 .map(ToString::to_string)
                 .unwrap_or(existing.account_label)
         };
-        // secondary_value contract (load-bearing for account-level legacy Telegram
-        // group whitelists and for the QQ access token):
-        //   None        → keep the stored value untouched;
-        //   Some("")    → clear the stored value (an empty whitelist means "no
-        //                 account-level filter", the global list then decides);
-        //   Some(other) → replace the stored value.
-        let final_secondary = match secondary_value {
+        let patch_opt = |next: Option<&str>, prev: Option<String>| match next {
             Some(s) => {
                 let t = s.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t.to_string())
-                }
+                (!t.is_empty()).then(|| t.to_string())
             }
-            None => existing.secondary_value,
+            None => prev,
         };
-        let final_proxy = match proxy_url {
-            Some(s) => {
-                let t = s.trim();
-                if t.is_empty() {
-                    None
-                } else {
-                    Some(t.to_string())
-                }
-            }
-            None => existing.proxy_url,
-        };
+        let final_secondary = patch_opt(secondary_value, existing.secondary_value);
+        let final_proxy = patch_opt(proxy_url, existing.proxy_url);
 
         let final_status = if existing.kind == ChannelKind::Web {
             "connected".to_string()

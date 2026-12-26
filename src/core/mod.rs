@@ -402,6 +402,97 @@ struct ReplySink<'a> {
     memory_refs: &'a [MemoryRefDto],
 }
 
+enum LoopSink<'a> {
+    Web(&'a tokio::sync::mpsc::UnboundedSender<BrainStreamEvent>),
+    Inbound { live: &'a LiveReplyGuard, stream: bool },
+    Routine,
+}
+
+impl LoopSink<'_> {
+    fn uses_stream(&self) -> bool {
+        match self {
+            LoopSink::Web(_) => true,
+            LoopSink::Inbound { stream, .. } => *stream,
+            LoopSink::Routine => false,
+        }
+    }
+
+    fn preserve_raw_round_text(&self) -> bool {
+        matches!(self, LoopSink::Web(_))
+    }
+
+    fn require_non_empty(&self) -> bool {
+        matches!(self, LoopSink::Web(_))
+    }
+
+    fn emit_fallback_on_empty_recovery(&self) -> bool {
+        !matches!(self, LoopSink::Routine)
+    }
+
+    fn emit_delta(&self, text: &str, dir: &mut LiveDirectiveFilter) -> bool {
+        match self {
+            LoopSink::Web(tx) => {
+                if !text.is_empty() {
+                    let _ = tx.send(BrainStreamEvent::Delta(text.to_string()));
+                    return true;
+                }
+                false
+            }
+            LoopSink::Inbound { live, .. } => {
+                let vis = dir.push(text);
+                if !vis.is_empty() {
+                    live.append_delta(&vis);
+                    return true;
+                }
+                false
+            }
+            LoopSink::Routine => false,
+        }
+    }
+
+    fn emit_raw(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self {
+            LoopSink::Web(tx) => {
+                let _ = tx.send(BrainStreamEvent::Delta(text.to_string()));
+            }
+            LoopSink::Inbound { live, .. } => live.append_delta(text),
+            LoopSink::Routine => {}
+        }
+    }
+
+    fn emit_round_break(&self, emitted_any: bool) {
+        match self {
+            LoopSink::Web(tx) => {
+                let _ = tx.send(BrainStreamEvent::Delta("\n".to_string()));
+            }
+            LoopSink::Inbound { live, .. } if emitted_any => live.append_delta("\n"),
+            _ => {}
+        }
+    }
+
+    fn emit_tool(&self, ev: StreamToolEvent) {
+        match self {
+            LoopSink::Web(tx) => {
+                let _ = tx.send(BrainStreamEvent::ToolStatus(ev));
+            }
+            LoopSink::Inbound { live, .. } => live.push_tool(ev),
+            LoopSink::Routine => {}
+        }
+    }
+
+    fn flush_directive(&self, dir: &mut LiveDirectiveFilter) {
+        if let LoopSink::Inbound { live, .. } = self {
+            let tail = dir.finish();
+            if !tail.is_empty() {
+                live.append_delta(&tail);
+            }
+        }
+    }
+}
+
 fn append_round_text(final_text: &mut String, round_text: &str) {
     if !final_text.is_empty() && !round_text.is_empty() {
         final_text.push('\n');
@@ -860,6 +951,214 @@ impl Brain {
         }
     }
 
+    /// Unified agentic tool-execution loop shared by Web SSE turns, external inbound replies
+    /// (Telegram/QQ), and scheduled routines.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_tool_loop(
+        &self,
+        mut req: LlmRequest,
+        answer_only_prompt: &str,
+        max_tool_rounds: usize,
+        tool_ctx: &ToolContext,
+        reply: &ReplySink<'_>,
+        sink: LoopSink<'_>,
+    ) -> Result<(String, Vec<ToolCallDto>, Vec<String>), (AppError, Option<ChatMessageDto>)> {
+        let mut state = ToolLoopState::default();
+        let mut directive_filter = LiveDirectiveFilter::new();
+        let mut emitted_any_live_text = false;
+        let mut saw_leaked_markup = false;
+        let uses_stream = sink.uses_stream();
+
+        for round in 0..=max_tool_rounds {
+            let final_round = enter_tool_round(round, max_tool_rounds, &mut req, answer_only_prompt);
+            let mut leak_filter = StreamLeakFilter::new();
+
+            let (round_text, pending_calls) = if uses_stream {
+                let mut delta_stream = match self.llm.chat_stream(req.clone()).await {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let persisted = self.persist_interrupted_reply(
+                            reply,
+                            &state.final_text,
+                            &state,
+                            &err.to_string(),
+                        );
+                        return Err((err, persisted));
+                    }
+                };
+                let mut round_text = String::new();
+                let mut pending_calls: Vec<LlmToolCall> = Vec::new();
+                let mut stream_error: Option<AppError> = None;
+
+                while let Some(ev_res) = delta_stream.next().await {
+                    match ev_res {
+                        Ok(LlmStreamEvent::TextDelta(delta)) => {
+                            round_text.push_str(&delta);
+                            let safe = leak_filter.push(&delta);
+                            if sink.emit_delta(&safe, &mut directive_filter) {
+                                emitted_any_live_text = true;
+                            }
+                        }
+                        Ok(LlmStreamEvent::ToolCalls(calls)) => pending_calls.extend(calls),
+                        Err(err) => {
+                            stream_error = Some(err);
+                            break;
+                        }
+                    }
+                }
+                let leak_tail = leak_filter.finish();
+                if sink.emit_delta(&leak_tail, &mut directive_filter) {
+                    emitted_any_live_text = true;
+                }
+                if let Some(err) = stream_error {
+                    let (clean_round, _) = strip_leaked_tool_markup(&round_text);
+                    let partial = merge_partial_text(&state.final_text, &clean_round);
+                    let persisted =
+                        self.persist_interrupted_reply(reply, &partial, &state, &err.to_string());
+                    return Err((err, persisted));
+                }
+                (round_text, pending_calls)
+            } else {
+                let turn = match self.llm.chat_complete_turn(req.clone()).await {
+                    Ok(turn) => turn,
+                    Err(err) => {
+                        let persisted = self.persist_interrupted_reply(
+                            reply,
+                            &state.final_text,
+                            &state,
+                            &err.to_string(),
+                        );
+                        return Err((err, persisted));
+                    }
+                };
+                let (clean_live, _) = strip_leaked_tool_markup(&turn.text);
+                if sink.emit_delta(&clean_live, &mut directive_filter) {
+                    emitted_any_live_text = true;
+                }
+                (turn.text, turn.tool_calls)
+            };
+
+            let (clean_round, leaked) = strip_leaked_tool_markup(&round_text);
+            if leaked || leak_filter.had_leak() {
+                saw_leaked_markup = true;
+                tracing::warn!(
+                    conversation_id = %reply.conversation_id,
+                    round,
+                    "stripped leaked model tool-call markup from reply"
+                );
+            }
+
+            if final_round || pending_calls.is_empty() {
+                if sink.preserve_raw_round_text() {
+                    append_round_text(&mut state.final_text, &clean_round);
+                } else {
+                    state.append_trimmed_text(&clean_round);
+                }
+                break;
+            }
+
+            if !clean_round.trim().is_empty() {
+                state.append_trimmed_text(&clean_round);
+                sink.emit_round_break(emitted_any_live_text);
+            }
+            state.push_assistant_tool_turn(&mut req, clean_round, &pending_calls);
+
+            for call in pending_calls {
+                let label = self.tools.label_for(&call.name);
+                let preview = summarize_tool_args(&call.arguments);
+                sink.emit_tool(StreamToolEvent {
+                    tool_name: call.name.clone(),
+                    label: label.clone(),
+                    summary: preview,
+                    status: "running".to_string(),
+                });
+
+                let (result_json, dto, mut paths) = self
+                    .tools
+                    .execute_call(&self.db, tool_ctx, &call.name, call.arguments)
+                    .await;
+                state.media_paths.append(&mut paths);
+                let is_err = result_json.get("error").is_some();
+                sink.emit_tool(StreamToolEvent {
+                    tool_name: call.name.clone(),
+                    label,
+                    summary: dto.result_snippet.clone(),
+                    status: if is_err { "error" } else { "done" }.to_string(),
+                });
+                state.record_tool_result(&mut req, call.id, &result_json, dto);
+            }
+        }
+
+        sink.flush_directive(&mut directive_filter);
+
+        // Recovery: if the entire reply was leaked tool-call markup, retry once answer-only.
+        if saw_leaked_markup && state.final_text.trim().is_empty() && state.media_paths.is_empty() {
+            enter_answer_only_round(&mut req, answer_only_prompt);
+            req.messages
+                .push(ChatTurn::text("user", LEAKED_TOOL_MARKUP_RECOVERY_PROMPT));
+            let mut retry_dir = LiveDirectiveFilter::new();
+            let recovered = if uses_stream {
+                match self.llm.chat_stream(req.clone()).await {
+                    Ok(mut retry_stream) => {
+                        let mut retry_text = String::new();
+                        let mut retry_leak = StreamLeakFilter::new();
+                        while let Some(Ok(ev)) = retry_stream.next().await {
+                            if let LlmStreamEvent::TextDelta(delta) = ev {
+                                retry_text.push_str(&delta);
+                                let safe = retry_leak.push(&delta);
+                                sink.emit_delta(&safe, &mut retry_dir);
+                            }
+                        }
+                        sink.emit_delta(&retry_leak.finish(), &mut retry_dir);
+                        sink.flush_directive(&mut retry_dir);
+                        strip_leaked_tool_markup(&retry_text).0
+                    }
+                    Err(_) => String::new(),
+                }
+            } else {
+                match self.llm.chat_complete_turn(req.clone()).await {
+                    Ok(turn) => {
+                        let (clean, _) = strip_leaked_tool_markup(&turn.text);
+                        sink.emit_raw(&clean);
+                        clean
+                    }
+                    Err(_) => String::new(),
+                }
+            };
+            if !recovered.trim().is_empty() {
+                if sink.preserve_raw_round_text() {
+                    append_round_text(&mut state.final_text, &recovered);
+                } else {
+                    state.append_trimmed_text(&recovered);
+                }
+            } else if sink.emit_fallback_on_empty_recovery() {
+                if sink.preserve_raw_round_text() {
+                    append_round_text(&mut state.final_text, LEAKED_TOOL_MARKUP_FALLBACK);
+                } else {
+                    state.append_trimmed_text(LEAKED_TOOL_MARKUP_FALLBACK);
+                }
+                sink.emit_raw(LEAKED_TOOL_MARKUP_FALLBACK);
+            }
+        }
+
+        let reply_text = state.final_text.trim().to_string();
+        if sink.require_non_empty() && reply_text.is_empty() && state.media_paths.is_empty() {
+            let message = "模型返回了空内容，请检查模型配置。";
+            let persisted = self.persist_interrupted_reply(reply, "", &state, message);
+            return Err((AppError::Upstream(message.to_string()), persisted));
+        }
+        if !sink.require_non_empty()
+            && reply_text.is_empty()
+            && state.media_paths.is_empty()
+            && !state.recorded_tools.is_empty()
+        {
+            let message = "模型在最后一轮未返回回复内容";
+            let persisted = self.persist_interrupted_reply(reply, "", &state, message);
+            return Err((AppError::Upstream(message.to_string()), persisted));
+        }
+        Ok((reply_text, state.recorded_tools, state.media_paths))
+    }
+
     /// Persist a Web user message, stream LLM response with transparent multi-round tool calls,
     /// persist the final assistant message with memory_refs + tool_calls, and trigger cold digest.
     pub fn run_web_turn(
@@ -884,22 +1183,11 @@ impl Brain {
                 }
             };
 
-            let speaker_handle = if conv.channel == ChannelKind::Web {
-                Some("admin")
-            } else {
-                None
-            };
-            let resolved_name = if let Some(handle) = speaker_handle {
-                brain
-                    .db
-                    .find_person_by_identity(ChannelKind::Web, handle)
-                    .ok()
-                    .flatten()
-                    .map(|p| p.name)
-                    .unwrap_or_else(|| sender_name.clone())
-            } else {
-                sender_name.clone()
-            };
+            let speaker_handle = (conv.channel == ChannelKind::Web).then_some("admin");
+            let resolved_name = speaker_handle
+                .and_then(|h| brain.db.find_person_by_identity(ChannelKind::Web, h).ok().flatten())
+                .map(|p| p.name)
+                .unwrap_or(sender_name);
 
             let user_msg = match brain.media.with_validated_attachments(&content, &attachments, |attachments| {
                 brain.db.append_message_with_attachments(
@@ -919,504 +1207,128 @@ impl Brain {
                     return;
                 }
             };
-            // Non-blocking message-count check for scheduled memory digestion
             brain.digest.notify_user_message(&conversation_id);
             yield BrainStreamEvent::UserMessage(user_msg.clone());
 
-            let prepared = match brain.build_request_with_memory(
-                &conv,
-                None,
-                &resolved_name,
-                speaker_handle,
-                &user_msg,
-            ) {
+            let PreparedTurn {
+                req,
+                answer_only_prompt,
+                retrieved,
+                soul,
+            } = match brain.build_request_with_memory(&conv, None, &resolved_name, speaker_handle, &user_msg) {
                 Ok(prepared) => prepared,
                 Err(err) => {
                     yield BrainStreamEvent::Error(err.to_string());
                     return;
                 }
             };
-            let PreparedTurn {
-                mut req,
-                answer_only_prompt,
-                retrieved,
-                soul,
-            } = prepared;
 
-            let tool_ctx = ToolContext {
-                conversation_id: conv.id.clone(),
-                conversation_title: conv.title.clone(),
-                channel: conv.channel,
-                is_group: conv.is_group,
-                speaker_name: resolved_name.clone(),
-                speaker_handle: user_msg.sender_handle.clone(),
-                invocation_source: ToolInvocationSource::Chat,
-            };
-
-            let reply = ReplySink {
-                conversation_id: &conversation_id,
-                bot_name: &soul.bot_name,
-                memory_refs: &retrieved.refs,
-            };
-            let mut state = ToolLoopState::default();
-            let max_tool_rounds = normalize_max_tool_rounds(soul.max_tool_rounds) as usize;
-            let mut saw_leaked_markup = false;
-
-            for round in 0..=max_tool_rounds {
-                let final_round = enter_tool_round(round, max_tool_rounds, &mut req, &answer_only_prompt);
-
-                let mut delta_stream = match brain.llm.chat_stream(req.clone()).await {
-                    Ok(s) => s,
-                    Err(err) => {
-                        brain.persist_interrupted_reply(
-                            &reply,
-                            &state.final_text,
-                            &state,
-                            &err.to_string(),
-                        );
-                        yield BrainStreamEvent::Error(err.to_string());
-                        return;
-                    }
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let b = brain.clone();
+            let conv_clone = conv.clone();
+            let user_msg_clone = user_msg.clone();
+            let handle = tokio::spawn(async move {
+                let tool_ctx = ToolContext {
+                    conversation_id: conv_clone.id.clone(),
+                    conversation_title: conv_clone.title.clone(),
+                    channel: conv_clone.channel,
+                    is_group: conv_clone.is_group,
+                    speaker_name: resolved_name,
+                    speaker_handle: user_msg_clone.sender_handle.clone(),
+                    invocation_source: ToolInvocationSource::Chat,
                 };
-
-                let mut round_text = String::new();
-                let mut pending_calls: Vec<LlmToolCall> = Vec::new();
-                let mut stream_error: Option<AppError> = None;
-                let mut leak_filter = StreamLeakFilter::new();
-
-                while let Some(ev_res) = delta_stream.next().await {
-                    match ev_res {
-                        Ok(LlmStreamEvent::TextDelta(delta)) => {
-                            round_text.push_str(&delta);
-                            let safe = leak_filter.push(&delta);
-                            if !safe.is_empty() {
-                                yield BrainStreamEvent::Delta(safe);
-                            }
-                        }
-                        Ok(LlmStreamEvent::ToolCalls(calls)) => {
-                            pending_calls.extend(calls);
-                        }
-                        Err(err) => {
-                            stream_error = Some(err);
-                            break;
-                        }
-                    }
-                }
-                let leak_tail = leak_filter.finish();
-                if !leak_tail.is_empty() {
-                    yield BrainStreamEvent::Delta(leak_tail);
-                }
-
-                if let Some(err) = stream_error {
-                    let (clean_round, _) = strip_leaked_tool_markup(&round_text);
-                    let partial = merge_partial_text(&state.final_text, &clean_round);
-                    brain.persist_interrupted_reply(
+                let reply = ReplySink {
+                    conversation_id: &conv_clone.id,
+                    bot_name: &soul.bot_name,
+                    memory_refs: &retrieved.refs,
+                };
+                let max_rounds = normalize_max_tool_rounds(soul.max_tool_rounds) as usize;
+                let res = b
+                    .execute_tool_loop(
+                        req,
+                        &answer_only_prompt,
+                        max_rounds,
+                        &tool_ctx,
                         &reply,
-                        &partial,
-                        &state,
-                        &err.to_string(),
-                    );
-                    yield BrainStreamEvent::Error(err.to_string());
-                    return;
-                }
-
-                let (clean_round, leaked) = strip_leaked_tool_markup(&round_text);
-                if leaked || leak_filter.had_leak() {
-                    saw_leaked_markup = true;
-                    tracing::warn!(
-                        conversation_id = %conversation_id,
-                        round,
-                        "stripped leaked model tool-call markup from web reply"
-                    );
-                }
-
-                if final_round {
-                    // The last allowed round answers only; tool calls returned here are
-                    // never executed.
-                    append_round_text(&mut state.final_text, &clean_round);
-                    break;
-                }
-
-                if pending_calls.is_empty() {
-                    append_round_text(&mut state.final_text, &clean_round);
-                    break;
-                }
-
-                if !clean_round.trim().is_empty() {
-                    state.append_trimmed_text(&clean_round);
-                    yield BrainStreamEvent::Delta("\n".to_string());
-                }
-
-                state.push_assistant_tool_turn(&mut req, clean_round, &pending_calls);
-
-                for call in pending_calls {
-                    let label = brain.tools.label_for(&call.name);
-                    let preview = summarize_tool_args(&call.arguments);
-                    yield BrainStreamEvent::ToolStatus(StreamToolEvent {
-                        tool_name: call.name.clone(),
-                        label: label.clone(),
-                        summary: preview.clone(),
-                        status: "running".to_string(),
-                    });
-
-                    let (result_json, dto, mut paths) = brain
-                        .tools
-                        .execute_call(&brain.db, &tool_ctx, &call.name, call.arguments)
-                        .await;
-                    state.media_paths.append(&mut paths);
-                    let is_err = result_json.get("error").is_some();
-
-                    yield BrainStreamEvent::ToolStatus(StreamToolEvent {
-                        tool_name: call.name.clone(),
-                        label,
-                        summary: dto.result_snippet.clone(),
-                        status: if is_err { "error" } else { "done" }.to_string(),
-                    });
-
-                    state.record_tool_result(&mut req, call.id, &result_json, dto);
-                }
-            }
-
-            // If the entire reply was leaked tool-call markup (e.g. malformed DeepSeek DSML),
-            // attempt one clean answer-only recovery pass instead of emitting raw markup.
-            if saw_leaked_markup && state.final_text.trim().is_empty() && state.media_paths.is_empty() {
-                enter_answer_only_round(&mut req, &answer_only_prompt);
-                req.messages.push(ChatTurn::text("user", LEAKED_TOOL_MARKUP_RECOVERY_PROMPT));
-                if let Ok(mut retry_stream) = brain.llm.chat_stream(req.clone()).await {
-                    let mut retry_text = String::new();
-                    let mut retry_filter = StreamLeakFilter::new();
-                    while let Some(Ok(ev)) = retry_stream.next().await {
-                        if let LlmStreamEvent::TextDelta(delta) = ev {
-                            retry_text.push_str(&delta);
-                            let safe = retry_filter.push(&delta);
-                            if !safe.is_empty() {
-                                yield BrainStreamEvent::Delta(safe);
-                            }
-                        }
+                        LoopSink::Web(&tx),
+                    )
+                    .await;
+                match res {
+                    Ok((trimmed, recorded_tools, media_paths)) => {
+                        let reply_quote = (!media_paths.is_empty() && b.image_reply_quotes_original())
+                            .then(|| message_quote_of(&user_msg_clone));
+                        let ev = match b.persist_tool_reply(
+                            &reply,
+                            &trimmed,
+                            &recorded_tools,
+                            &media_paths,
+                            reply_quote.as_ref(),
+                            None,
+                        ) {
+                            Ok(message) => BrainStreamEvent::Done { message },
+                            Err(err) => BrainStreamEvent::Error(err.to_string()),
+                        };
+                        let _ = tx.send(ev);
                     }
-                    let tail = retry_filter.finish();
-                    if !tail.is_empty() {
-                        yield BrainStreamEvent::Delta(tail);
+                    Err((err, _)) => {
+                        let _ = tx.send(BrainStreamEvent::Error(err.to_string()));
                     }
-                    let (clean_retry, _) = strip_leaked_tool_markup(&retry_text);
-                    append_round_text(&mut state.final_text, &clean_retry);
                 }
-                if state.final_text.trim().is_empty() {
-                    append_round_text(&mut state.final_text, LEAKED_TOOL_MARKUP_FALLBACK);
-                    yield BrainStreamEvent::Delta(LEAKED_TOOL_MARKUP_FALLBACK.to_string());
+            });
+            struct AbortOnDrop(tokio::task::AbortHandle);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
                 }
             }
-
-            let trimmed = state.final_text.trim();
-            if trimmed.is_empty() && state.media_paths.is_empty() {
-                let message = "模型返回了空内容，请检查模型配置。";
-                brain.persist_interrupted_reply(&reply, "", &state, message);
-                yield BrainStreamEvent::Error(message.to_string());
-                return;
-            }
-
-            // An image-carrying reply quotes the user's message when the image tool's
-            // `reply_to_original` default is on.
-            let reply_quote = (!state.media_paths.is_empty()
-                && brain.image_reply_quotes_original())
-            .then(|| message_quote_of(&user_msg));
-
-            match brain.persist_tool_reply(
-                &reply,
-                trimmed,
-                &state.recorded_tools,
-                &state.media_paths,
-                reply_quote.as_ref(),
-                None,
-            ) {
-                Ok(bot_msg) => {
-                    yield BrainStreamEvent::Done { message: bot_msg };
-                }
-                Err(err) => {
-                    yield BrainStreamEvent::Error(err.to_string());
-                }
+            let _guard = AbortOnDrop(handle.abort_handle());
+            while let Some(ev) = rx.recv().await {
+                yield ev;
             }
         })
     }
 
-    /// Execute an agentic turn for inbound external messages (Telegram, QQ), streaming tokens
-    /// and tool status updates to `live` in real time when the gateway supports streaming.
     async fn run_inbound_tool_loop(
         &self,
-        mut req: LlmRequest,
+        req: LlmRequest,
         answer_only_prompt: &str,
         max_tool_rounds: usize,
         tool_ctx: &ToolContext,
         reply: &ReplySink<'_>,
         live: &LiveReplyGuard,
     ) -> Result<(String, Vec<ToolCallDto>, Vec<String>), (AppError, Option<ChatMessageDto>)> {
-        let mut state = ToolLoopState::default();
-        let mut directive_filter = LiveDirectiveFilter::new();
-        let mut emitted_any_live_text = false;
-        let mut saw_leaked_markup = false;
-
-        for round in 0..=max_tool_rounds {
-            let final_round = enter_tool_round(round, max_tool_rounds, &mut req, answer_only_prompt);
-            let mut leak_filter = StreamLeakFilter::new();
-
-            let (round_text, pending_calls) = if self.llm.prefers_inbound_stream() {
-                let mut delta_stream = match self.llm.chat_stream(req.clone()).await {
-                    Ok(stream) => stream,
-                    Err(err) => {
-                        let persisted = self.persist_interrupted_reply(
-                            reply,
-                            &state.final_text,
-                            &state,
-                            &err.to_string(),
-                        );
-                        return Err((err, persisted));
-                    }
-                };
-                let mut round_text = String::new();
-                let mut pending_calls: Vec<LlmToolCall> = Vec::new();
-                let mut stream_error: Option<AppError> = None;
-
-                while let Some(ev_res) = delta_stream.next().await {
-                    match ev_res {
-                        Ok(LlmStreamEvent::TextDelta(delta)) => {
-                            round_text.push_str(&delta);
-                            let safe = leak_filter.push(&delta);
-                            let visible = directive_filter.push(&safe);
-                            if !visible.is_empty() {
-                                emitted_any_live_text = true;
-                                live.append_delta(&visible);
-                            }
-                        }
-                        Ok(LlmStreamEvent::ToolCalls(calls)) => {
-                            pending_calls.extend(calls);
-                        }
-                        Err(err) => {
-                            stream_error = Some(err);
-                            break;
-                        }
-                    }
-                }
-                let leak_tail = leak_filter.finish();
-                let visible_tail = directive_filter.push(&leak_tail);
-                if !visible_tail.is_empty() {
-                    emitted_any_live_text = true;
-                    live.append_delta(&visible_tail);
-                }
-
-                if let Some(err) = stream_error {
-                    let (clean_round, _) = strip_leaked_tool_markup(&round_text);
-                    let partial = merge_partial_text(&state.final_text, &clean_round);
-                    let persisted =
-                        self.persist_interrupted_reply(reply, &partial, &state, &err.to_string());
-                    return Err((err, persisted));
-                }
-                (round_text, pending_calls)
-            } else {
-                let turn = match self.llm.chat_complete_turn(req.clone()).await {
-                    Ok(turn) => turn,
-                    Err(err) => {
-                        let persisted = self.persist_interrupted_reply(
-                            reply,
-                            &state.final_text,
-                            &state,
-                            &err.to_string(),
-                        );
-                        return Err((err, persisted));
-                    }
-                };
-                let (clean_live, _) = strip_leaked_tool_markup(&turn.text);
-                let visible = directive_filter.push(&clean_live);
-                if !visible.is_empty() {
-                    emitted_any_live_text = true;
-                    live.append_delta(&visible);
-                }
-                (turn.text, turn.tool_calls)
-            };
-
-            let (clean_round, leaked) = strip_leaked_tool_markup(&round_text);
-            if leaked || leak_filter.had_leak() {
-                saw_leaked_markup = true;
-                tracing::warn!(
-                    conversation_id = %reply.conversation_id,
-                    round,
-                    "stripped leaked model tool-call markup from inbound reply"
-                );
-            }
-
-            if final_round || pending_calls.is_empty() {
-                state.append_trimmed_text(&clean_round);
-                break;
-            }
-
-            if !clean_round.trim().is_empty() {
-                state.append_trimmed_text(&clean_round);
-                if emitted_any_live_text {
-                    live.append_delta("\n");
-                }
-            }
-            state.push_assistant_tool_turn(&mut req, clean_round, &pending_calls);
-
-            for call in pending_calls {
-                let label = self.tools.label_for(&call.name);
-                let preview = summarize_tool_args(&call.arguments);
-                live.push_tool(StreamToolEvent {
-                    tool_name: call.name.clone(),
-                    label: label.clone(),
-                    summary: preview,
-                    status: "running".to_string(),
-                });
-
-                let (result_json, dto, mut paths) = self
-                    .tools
-                    .execute_call(&self.db, tool_ctx, &call.name, call.arguments)
-                    .await;
-                state.media_paths.append(&mut paths);
-                let is_err = result_json.get("error").is_some();
-                live.push_tool(StreamToolEvent {
-                    tool_name: call.name.clone(),
-                    label,
-                    summary: dto.result_snippet.clone(),
-                    status: if is_err { "error" } else { "done" }.to_string(),
-                });
-                state.record_tool_result(&mut req, call.id, &result_json, dto);
-            }
-        }
-
-        let tail = directive_filter.finish();
-        if !tail.is_empty() {
-            live.append_delta(&tail);
-        }
-
-        // Recovery: if the model emitted ONLY leaked tool-call markup, retry once answer-only.
-        if saw_leaked_markup && state.final_text.trim().is_empty() && state.media_paths.is_empty() {
-            enter_answer_only_round(&mut req, answer_only_prompt);
-            req.messages
-                .push(ChatTurn::text("user", LEAKED_TOOL_MARKUP_RECOVERY_PROMPT));
-            let recovered = if self.llm.prefers_inbound_stream() {
-                match self.llm.chat_stream(req.clone()).await {
-                    Ok(mut retry_stream) => {
-                        let mut retry_text = String::new();
-                        let mut retry_leak = StreamLeakFilter::new();
-                        let mut retry_dir = LiveDirectiveFilter::new();
-                        while let Some(Ok(ev)) = retry_stream.next().await {
-                            if let LlmStreamEvent::TextDelta(delta) = ev {
-                                retry_text.push_str(&delta);
-                                let safe = retry_leak.push(&delta);
-                                let vis = retry_dir.push(&safe);
-                                if !vis.is_empty() {
-                                    live.append_delta(&vis);
-                                }
-                            }
-                        }
-                        let tail = retry_dir.push(&retry_leak.finish());
-                        if !tail.is_empty() {
-                            live.append_delta(&tail);
-                        }
-                        let tail2 = retry_dir.finish();
-                        if !tail2.is_empty() {
-                            live.append_delta(&tail2);
-                        }
-                        strip_leaked_tool_markup(&retry_text).0
-                    }
-                    Err(_) => String::new(),
-                }
-            } else {
-                match self.llm.chat_complete_turn(req.clone()).await {
-                    Ok(turn) => {
-                        let (clean, _) = strip_leaked_tool_markup(&turn.text);
-                        if !clean.is_empty() {
-                            live.append_delta(&clean);
-                        }
-                        clean
-                    }
-                    Err(_) => String::new(),
-                }
-            };
-            if !recovered.trim().is_empty() {
-                state.append_trimmed_text(&recovered);
-            } else {
-                state.append_trimmed_text(LEAKED_TOOL_MARKUP_FALLBACK);
-                live.append_delta(LEAKED_TOOL_MARKUP_FALLBACK);
-            }
-        }
-
-        let reply_text = state.final_text.trim().to_string();
-        if reply_text.is_empty() && state.media_paths.is_empty() && !state.recorded_tools.is_empty()
-        {
-            let message = "模型在最后一轮未返回回复内容";
-            let persisted = self.persist_interrupted_reply(reply, "", &state, message);
-            return Err((AppError::Upstream(message.to_string()), persisted));
-        }
-        Ok((reply_text, state.recorded_tools, state.media_paths))
+        self.execute_tool_loop(
+            req,
+            answer_only_prompt,
+            max_tool_rounds,
+            tool_ctx,
+            reply,
+            LoopSink::Inbound {
+                live,
+                stream: self.llm.prefers_inbound_stream(),
+            },
+        )
+        .await
     }
 
-    /// Execute an agentic non-streaming turn (used by Routines).
-    ///
-    /// Enforces the same round budget as the streaming path: the final allowed round answers
-    /// only, clearing tools and any tool calls the model returns there. A model failure after
-    /// tools already ran persists the executed calls with an explicit failure marker.
     async fn run_complete_tool_loop(
         &self,
-        mut req: LlmRequest,
+        req: LlmRequest,
         answer_only_prompt: &str,
         max_tool_rounds: usize,
         tool_ctx: &ToolContext,
         reply: &ReplySink<'_>,
     ) -> AppResult<(String, Vec<ToolCallDto>, Vec<String>)> {
-        let mut state = ToolLoopState::default();
-        let mut saw_leaked_markup = false;
-
-        for round in 0..=max_tool_rounds {
-            let final_round = enter_tool_round(round, max_tool_rounds, &mut req, answer_only_prompt);
-
-            let turn = match self.llm.chat_complete_turn(req.clone()).await {
-                Ok(turn) => turn,
-                Err(err) => {
-                    self.persist_interrupted_reply(reply, &state.final_text, &state, &err.to_string());
-                    return Err(err);
-                }
-            };
-
-            let (clean_text, leaked) = strip_leaked_tool_markup(&turn.text);
-            if leaked {
-                saw_leaked_markup = true;
-            }
-
-            if final_round || turn.tool_calls.is_empty() {
-                state.append_trimmed_text(&clean_text);
-                break;
-            }
-
-            state.append_trimmed_text(&clean_text);
-            state.push_assistant_tool_turn(&mut req, clean_text, &turn.tool_calls);
-
-            for call in turn.tool_calls {
-                let (result_json, dto, mut paths) = self
-                    .tools
-                    .execute_call(&self.db, tool_ctx, &call.name, call.arguments)
-                    .await;
-                state.media_paths.append(&mut paths);
-                state.record_tool_result(&mut req, call.id, &result_json, dto);
-            }
-        }
-
-        if saw_leaked_markup && state.final_text.trim().is_empty() && state.media_paths.is_empty() {
-            enter_answer_only_round(&mut req, answer_only_prompt);
-            req.messages
-                .push(ChatTurn::text("user", LEAKED_TOOL_MARKUP_RECOVERY_PROMPT));
-            if let Ok(turn) = self.llm.chat_complete_turn(req.clone()).await {
-                let (clean, _) = strip_leaked_tool_markup(&turn.text);
-                state.append_trimmed_text(&clean);
-            }
-        }
-
-        let reply_text = state.final_text.trim().to_string();
-        if reply_text.is_empty() && state.media_paths.is_empty() && !state.recorded_tools.is_empty() {
-            let message = "模型在最后一轮未返回回复内容";
-            self.persist_interrupted_reply(reply, "", &state, message);
-            return Err(AppError::Upstream(message.to_string()));
-        }
-        Ok((reply_text, state.recorded_tools, state.media_paths))
+        self.execute_tool_loop(
+            req,
+            answer_only_prompt,
+            max_tool_rounds,
+            tool_ctx,
+            reply,
+            LoopSink::Routine,
+        )
+        .await
+        .map_err(|(err, _)| err)
     }
 
     /// Handle an inbound message from an external channel (Telegram, QQ, etc.).

@@ -467,6 +467,35 @@ pub fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
+pub(crate) fn query_vec<T, P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> AppResult<Vec<T>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map(params, f)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+pub(crate) fn query_opt<T, P: rusqlite::Params>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> AppResult<Option<T>> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    Ok(stmt.query_row(params, f).optional()?)
+}
+
+pub(crate) fn parse_json_or_default<T: serde::de::DeserializeOwned + Default>(raw: &str) -> T {
+    let t = raw.trim();
+    if t.is_empty() || t == "[]" || t == "{}" {
+        return T::default();
+    }
+    serde_json::from_str(t).unwrap_or_default()
+}
+
 pub fn format_display_time_with_today(iso: &str, today: NaiveDate) -> String {
     let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else {
         return iso.to_string();

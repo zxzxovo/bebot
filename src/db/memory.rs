@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use crate::db::cache::{EpisodesIndex, IndexedEpisode, IndexedLore, LoreIndex, PeopleIndex};
 use crate::db::soul::memory_dedupe_key;
-use crate::db::{Db, format_display_time, now_iso};
+use crate::db::{Db, format_display_time, now_iso, parse_json_or_default, query_vec};
 use crate::error::{AppError, AppResult};
 use crate::types::{
     ChannelKind, EpisodeDto, EpisodeStatus, GroupLoreDto, PersonDto, PersonMemoryDto,
@@ -33,7 +33,7 @@ impl Db {
         crate::db::bench::bump_rows();
         let traits_json: String = row.get(5)?;
         let last_seen_raw: String = row.get(6)?;
-        let traits: Vec<String> = serde_json::from_str(&traits_json).unwrap_or_default();
+        let traits: Vec<String> = parse_json_or_default(&traits_json);
         Ok(PersonDto {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -609,58 +609,50 @@ impl Db {
         conn: &Connection,
         person_id: &str,
     ) -> AppResult<Vec<PersonMemoryDto>> {
-        let mut stmt = conn.prepare(
+        query_vec(
+            conn,
             "SELECT id, person_id, event_date, event_text, source_label, conversation_id, created_at
              FROM person_memories
              WHERE person_id = ?1
              ORDER BY event_date ASC, created_at ASC",
-        )?;
-        let rows = stmt.query_map(params![person_id], |row| {
-            #[cfg(test)]
-            crate::db::bench::bump_rows();
-            Ok(PersonMemoryDto {
-                id: row.get(0)?,
-                person_id: row.get(1)?,
-                event_date: row.get(2)?,
-                event_text: row.get(3)?,
-                source_label: row.get(4)?,
-                conversation_id: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            params![person_id],
+            Self::person_memory_from_row,
+        )
     }
 
     pub fn list_person_memories(&self, person_id: &str) -> AppResult<Vec<PersonMemoryDto>> {
         self.with_conn(|conn| Self::list_person_memories_conn(conn, person_id))
     }
 
-    /// Newest events of one person, limited so a hot-path prompt build never loads a long
-    /// event history in full.
+    fn person_memory_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PersonMemoryDto> {
+        #[cfg(test)]
+        crate::db::bench::bump_rows();
+        Ok(PersonMemoryDto {
+            id: row.get(0)?,
+            person_id: row.get(1)?,
+            event_date: row.get(2)?,
+            event_text: row.get(3)?,
+            source_label: row.get(4)?,
+            conversation_id: row.get(5)?,
+            created_at: row.get(6)?,
+        })
+    }
+
     pub(crate) fn list_recent_person_memories_conn(
         conn: &Connection,
         person_id: &str,
         limit: usize,
     ) -> AppResult<Vec<PersonMemoryDto>> {
-        let mut stmt = conn.prepare_cached(
+        query_vec(
+            conn,
             "SELECT id, person_id, event_date, event_text, source_label, conversation_id, created_at
              FROM person_memories
              WHERE person_id = ?1
              ORDER BY event_date DESC, created_at DESC
              LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![person_id, limit as i64], |row| {
-            Ok(PersonMemoryDto {
-                id: row.get(0)?,
-                person_id: row.get(1)?,
-                event_date: row.get(2)?,
-                event_text: row.get(3)?,
-                source_label: row.get(4)?,
-                conversation_id: row.get(5)?,
-                created_at: row.get(6)?,
-            })
-        })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+            params![person_id, limit as i64],
+            Self::person_memory_from_row,
+        )
     }
 
     pub fn list_recent_person_memories(
@@ -698,8 +690,6 @@ impl Db {
         };
         let id = Uuid::new_v4().to_string();
         let now = now_iso();
-        // `RETURNING` hands back the row just written, so the new record is never looked up
-        // by scanning the person's whole event history.
         conn.query_row(
             "INSERT INTO person_memories
              (id, person_id, event_date, event_text, source_label, conversation_id, created_at)
@@ -710,27 +700,11 @@ impl Db {
                 person_id,
                 date,
                 text,
-                source_label
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty()),
-                conversation_id
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty()),
+                source_label.map(str::trim).filter(|v| !v.is_empty()),
+                conversation_id.map(str::trim).filter(|v| !v.is_empty()),
                 now
             ],
-            |row| {
-                #[cfg(test)]
-                crate::db::bench::bump_rows();
-                Ok(PersonMemoryDto {
-                    id: row.get(0)?,
-                    person_id: row.get(1)?,
-                    event_date: row.get(2)?,
-                    event_text: row.get(3)?,
-                    source_label: row.get(4)?,
-                    conversation_id: row.get(5)?,
-                    created_at: row.get(6)?,
-                })
-            },
+            Self::person_memory_from_row,
         )
         .map_err(Into::into)
     }
@@ -755,8 +729,6 @@ impl Db {
         })
     }
 
-    /// Corrects one timeline entry. `person_id` is part of the WHERE clause, so a memory id
-    /// that belongs to somebody else reads as missing instead of being silently rewritten.
     pub fn update_person_memory(
         &self,
         person_id: &str,
@@ -774,30 +746,17 @@ impl Db {
             event_date.trim().to_string()
         };
         self.with_conn(|conn| {
-            let updated = conn
-                .query_row(
-                    "UPDATE person_memories
-                     SET event_date = ?3, event_text = ?4
-                     WHERE id = ?1 AND person_id = ?2
-                     RETURNING id, person_id, event_date, event_text, source_label,
-                               conversation_id, created_at",
-                    params![memory_id, person_id, date, text],
-                    |row| {
-                        #[cfg(test)]
-                        crate::db::bench::bump_rows();
-                        Ok(PersonMemoryDto {
-                            id: row.get(0)?,
-                            person_id: row.get(1)?,
-                            event_date: row.get(2)?,
-                            event_text: row.get(3)?,
-                            source_label: row.get(4)?,
-                            conversation_id: row.get(5)?,
-                            created_at: row.get(6)?,
-                        })
-                    },
-                )
-                .optional()?;
-            updated.ok_or_else(|| AppError::NotFound("未找到该人物记忆".to_string()))
+            conn.query_row(
+                "UPDATE person_memories
+                 SET event_date = ?3, event_text = ?4
+                 WHERE id = ?1 AND person_id = ?2
+                 RETURNING id, person_id, event_date, event_text, source_label,
+                           conversation_id, created_at",
+                params![memory_id, person_id, date, text],
+                Self::person_memory_from_row,
+            )
+            .optional()?
+            .ok_or_else(|| AppError::NotFound("未找到该人物记忆".to_string()))
         })
     }
 
@@ -984,23 +943,22 @@ impl Db {
     )";
 
     pub(crate) fn list_lore_conn(conn: &Connection) -> AppResult<Vec<GroupLoreDto>> {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, group_name, channel, conversation_id,
-                   CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
-                       SELECT 1 FROM conversations c WHERE c.id = l.conversation_id
-                   ) THEN 1 ELSE 0 END,
-                   phrase, meaning, origin, updated_at
-             FROM group_lore l
-             WHERE NOT l.private_source AND NOT {}
-             ORDER BY updated_at DESC",
-            Self::PRIVATE_LORE_SOURCE,
-        ))?;
-        let rows = stmt.query_map([], Self::lore_from_row)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
-        }
-        Ok(out)
+        query_vec(
+            conn,
+            &format!(
+                "SELECT id, group_name, channel, conversation_id,
+                       CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
+                           SELECT 1 FROM conversations c WHERE c.id = l.conversation_id
+                       ) THEN 1 ELSE 0 END,
+                       phrase, meaning, origin, updated_at
+                 FROM group_lore l
+                 WHERE NOT l.private_source AND NOT {}
+                 ORDER BY updated_at DESC",
+                Self::PRIVATE_LORE_SOURCE,
+            ),
+            [],
+            Self::lore_from_row,
+        )
     }
 
     pub fn list_lore(&self) -> AppResult<Vec<GroupLoreDto>> {
@@ -1424,7 +1382,8 @@ impl Db {
 
     pub(crate) fn list_episodes_conn(conn: &Connection) -> AppResult<Vec<EpisodeDto>> {
         Self::refresh_stale_episodes_conn(conn, Utc::now())?;
-        let mut stmt = conn.prepare(
+        query_vec(
+            conn,
             "SELECT id, title, scope_label, channel, conversation_id,
                    CASE WHEN conversation_id IS NOT NULL AND NOT EXISTS (
                        SELECT 1 FROM conversations c WHERE c.id = episodes.conversation_id
@@ -1433,13 +1392,9 @@ impl Db {
              FROM episodes
              ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END,
                       updated_at DESC",
-        )?;
-        let rows = stmt.query_map([], Self::episode_from_row)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
-        }
-        Ok(out)
+            [],
+            Self::episode_from_row,
+        )
     }
 
     pub fn list_episodes(&self) -> AppResult<Vec<EpisodeDto>> {

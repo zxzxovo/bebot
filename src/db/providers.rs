@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
-use super::{Db, now_iso};
+use super::{Db, now_iso, query_vec};
 use crate::error::{AppError, AppResult};
 use crate::types::{
     InputModality, ModelCategory, ModelConfigDto, ModelRole, ModelRoleDto, ModelRolePolicyDto,
@@ -267,16 +267,13 @@ impl Db {
 
     pub fn list_providers(&self) -> AppResult<Vec<ProviderRecord>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            query_vec(
+                conn,
                 "SELECT id, name, protocol, base_url, api_key, status, models_json, model_configs_json
                  FROM providers ORDER BY created_at ASC",
-            )?;
-            let rows = stmt.query_map([], provider_from_row)?;
-            let mut result = Vec::new();
-            for item in rows {
-                result.push(item?);
-            }
-            Ok(result)
+                [],
+                provider_from_row,
+            )
         })
     }
 
