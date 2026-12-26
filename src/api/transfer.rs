@@ -1,5 +1,4 @@
-//! Admin-only migration routes. The request body is streamed to disk, not a JSON/base64
-//! allocation. A single active preview belongs to this router, never to a process global.
+//! Admin-only migration routes; request body streams to disk and preview belongs to this router.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,7 +28,6 @@ type Slot = Arc<Mutex<Option<Preview>>>;
 mod tests;
 
 pub(super) fn routes() -> Router<AppState> {
-    let slot: Slot = Default::default();
     Router::new()
         .route("/system/backup", get(download))
         .route("/system/backup/full", get(download_full))
@@ -37,13 +35,13 @@ pub(super) fn routes() -> Router<AppState> {
         .route("/system/restore/preview", post(preview))
         .route("/system/restore/confirm", post(confirm))
         .route("/system/restore/cancel", post(cancel))
-        .layer(DefaultBodyLimit::max(16 * 1024)) // only the small JSON commands; preview uses Body
-        .layer(Extension(slot))
+        .layer(DefaultBodyLimit::max(16 * 1024))
+        .layer(Extension(Slot::default()))
 }
 
 fn require_write(headers: &HeaderMap) -> AppResult<()> {
     if headers.get("x-bebot-restore").is_some_and(|v| v == "1")
-        && headers.get("sec-fetch-site").is_none_or(|site| site == "same-origin" || site == "none")
+        && headers.get("sec-fetch-site").is_none_or(|s| s == "same-origin" || s == "none")
     {
         Ok(())
     } else {
@@ -51,13 +49,13 @@ fn require_write(headers: &HeaderMap) -> AppResult<()> {
     }
 }
 
-async fn download(_auth: AuthSession, State(state): State<AppState>) -> AppResult<Response> {
-    export(state, false).await
+fn busy() -> AppError { AppError::Conflict("另一项备份校验或恢复正在进行".into()) }
+fn too_large() -> Response {
+    (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error":"备份不能超过 1 GiB"}))).into_response()
 }
 
-async fn download_full(_auth: AuthSession, State(state): State<AppState>) -> AppResult<Response> {
-    export(state, true).await
-}
+async fn download(_a: AuthSession, State(s): State<AppState>) -> AppResult<Response> { export(s, false).await }
+async fn download_full(_a: AuthSession, State(s): State<AppState>) -> AppResult<Response> { export(s, true).await }
 
 async fn export(state: AppState, full: bool) -> AppResult<Response> {
     let (scratch, path) = tokio::task::spawn_blocking(move || -> AppResult<_> {
@@ -74,38 +72,26 @@ async fn export(state: AppState, full: bool) -> AppResult<Response> {
     let file = tokio::fs::File::open(path).await.map_err(storage_error)?;
     let size = file.metadata().await.map_err(storage_error)?.len();
     let stream = async_stream::try_stream! {
-        let _work = scratch;
-        let mut reader = file;
+        let (_work, mut reader) = (scratch, file);
         loop {
             let mut buf = bytes::BytesMut::with_capacity(128 * 1024);
-            let read = reader.read_buf(&mut buf).await?;
-            if read == 0 { break; }
+            if reader.read_buf(&mut buf).await? == 0 { break; }
             yield buf.freeze();
         }
     };
-    fn body(s: impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static) -> Body {
-        Body::from_stream(s)
-    }
+    fn body(s: impl futures_util::Stream<Item = std::io::Result<bytes::Bytes>> + Send + 'static) -> Body { Body::from_stream(s) }
     let stamp = Local::now().format("%Y%m%d-%H%M%S");
-    let extension = if full { "bebot" } else { "db" };
+    let ext = if full { "bebot" } else { "db" };
     Ok(([
         (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"bebot-backup-{stamp}.{extension}\"")),
+        (header::CONTENT_DISPOSITION, format!("attachment; filename=\"bebot-backup-{stamp}.{ext}\"")),
         (header::CONTENT_LENGTH, size.to_string()),
         (header::CACHE_CONTROL, "private, no-store".to_string()),
     ], body(stream)).into_response())
 }
 
-fn busy() -> AppError {
-    AppError::Conflict("另一项备份校验或恢复正在进行".into())
-}
-
-fn too_large() -> Response {
-    (StatusCode::PAYLOAD_TOO_LARGE, Json(serde_json::json!({"error":"备份不能超过 1 GiB"}))).into_response()
-}
-
 async fn preview(
-    _auth: AuthSession,
+    _a: AuthSession,
     State(state): State<AppState>,
     Extension(slot): Extension<Slot>,
     headers: HeaderMap,
@@ -115,19 +101,17 @@ async fn preview(
     if !headers.get(header::CONTENT_TYPE).is_some_and(|v| v == "application/octet-stream") {
         return Err(AppError::BadRequest("请选择数据库或迁移包文件".into()));
     }
-    if headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok()).is_some_and(|size| size > MAX_BYTES) {
+    if headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok()).is_some_and(|n| n > MAX_BYTES) {
         return Ok(too_large());
     }
     let mut guard = slot.try_lock().map_err(|_| busy())?;
     if transfer::status(&state.db)?.pending_id.is_some() { return Err(busy()); }
     let work = Scratch::new(&state.db_path)?;
     let mut file = tokio::fs::File::create_new(work.0.join("upload.db")).await.map_err(storage_error)?;
-    let mut input = body.into_data_stream();
-    let mut len = 0u64;
-    let mut hasher = Sha256::new();
+    let (mut input, mut len, mut hasher) = (body.into_data_stream(), 0u64, Sha256::new());
     while let Some(bytes) = tokio::time::timeout(Duration::from_secs(60), input.next()).await
-        .map_err(|_| AppError::BadRequest("上传超时，请重试".into()))? {
+        .map_err(|_| AppError::BadRequest("上传超时，请重试".into()))?
+    {
         let chunk = bytes.map_err(|_| AppError::BadRequest("上传中断，请重试".into()))?;
         len += chunk.len() as u64;
         if len > MAX_BYTES { return Ok(too_large()); }
@@ -139,51 +123,48 @@ async fn preview(
     file.sync_all().await.map_err(storage_error)?;
     drop(file);
     let digest = hasher.finalize().into();
-    let checked = tokio::task::spawn_blocking(move || {
-        Preview::new(&state.db_path, &state.media_dir, work, digest)
-    }).await.map_err(storage_error)??;
-    let summary = checked.summary.clone();
-    let id = summary.id.clone();
-    let deadline = checked.deadline;
+    let checked = tokio::task::spawn_blocking(move || Preview::new(&state.db_path, &state.media_dir, work, digest))
+        .await.map_err(storage_error)??;
+    let (summary, id, deadline) = (checked.summary.clone(), checked.summary.id.clone(), checked.deadline);
     *guard = Some(checked);
     let weak = Arc::downgrade(&slot);
     tokio::spawn(async move {
         tokio::time::sleep_until(deadline).await;
         if let Some(slot) = weak.upgrade() {
-            let mut preview = slot.lock().await;
-            if preview.as_ref().is_some_and(|p| p.summary.id == id) { *preview = None; }
+            let mut p = slot.lock().await;
+            if p.as_ref().is_some_and(|x| x.summary.id == id) { *p = None; }
         }
     });
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(summary)).into_response())
 }
 
-async fn status(_auth: AuthSession, State(state): State<AppState>) -> AppResult<Response> {
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(transfer::status(&state.db)?)).into_response())
+async fn status(_a: AuthSession, State(s): State<AppState>) -> AppResult<Response> {
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(transfer::status(&s.db)?)).into_response())
 }
 
 async fn confirm(
-    _auth: AuthSession,
-    State(state): State<AppState>,
+    _a: AuthSession,
+    State(s): State<AppState>,
     Extension(slot): Extension<Slot>,
     headers: HeaderMap,
     Json(req): Json<RestoreConfirmRequest>,
 ) -> AppResult<Json<RestoreStatusDto>> {
     require_write(&headers)?;
     let mut guard = slot.try_lock().map_err(|_| busy())?;
-    if transfer::status(&state.db)?.pending_id.is_some() { return Err(busy()); }
+    if transfer::status(&s.db)?.pending_id.is_some() { return Err(busy()); }
     let item = guard.as_ref().filter(|p| p.summary.id == req.id).ok_or_else(transfer::expired)?;
-    let db = state.db.clone();
-    let correct = tokio::task::spawn_blocking(move || auth::check_admin_password(&db, &req.current_password))
+    let db = s.db.clone();
+    let ok = tokio::task::spawn_blocking(move || auth::check_admin_password(&db, &req.current_password))
         .await.map_err(storage_error)??;
-    if !correct { return Err(AppError::BadRequest("当前管理员密码不正确".into())); }
-    item.confirm(&state.db, &state.db_path)?;
+    if !ok { return Err(AppError::BadRequest("当前管理员密码不正确".into())); }
+    item.confirm(&s.db, &s.db_path)?;
     *guard = None;
-    Ok(Json(transfer::status(&state.db)?))
+    Ok(Json(transfer::status(&s.db)?))
 }
 
 async fn cancel(
-    _auth: AuthSession,
-    State(state): State<AppState>,
+    _a: AuthSession,
+    State(s): State<AppState>,
     Extension(slot): Extension<Slot>,
     headers: HeaderMap,
     Json(req): Json<RestoreCancelRequest>,
@@ -193,7 +174,7 @@ async fn cancel(
     if guard.as_ref().is_some_and(|p| p.summary.id == req.id) {
         *guard = None;
     } else {
-        transfer::cancel(&state.db, &state.db_path, &req.id)?;
+        transfer::cancel(&s.db, &s.db_path, &req.id)?;
     }
-    Ok(Json(transfer::status(&state.db)?))
+    Ok(Json(transfer::status(&s.db)?))
 }

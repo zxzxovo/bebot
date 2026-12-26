@@ -25,10 +25,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::{AppError, AppResult};
 
 const MIGRATIONS_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS _migrations (
-                    version INTEGER PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    applied_at TEXT NOT NULL
-                );";
+    version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);";
 
 const MIGRATIONS: &[(i64, &str, &str)] = &[
     (1, "0001_init", include_str!("migrations/0001_init.sql")),
@@ -54,12 +51,8 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
 
 #[derive(Debug, Clone)]
 pub struct SystemCounts {
-    pub conversations: i32,
-    pub messages: i32,
-    pub people: i32,
-    pub lore: i32,
-    pub episodes: i32,
-    pub routines: i32,
+    pub conversations: i32, pub messages: i32, pub people: i32,
+    pub lore: i32, pub episodes: i32, pub routines: i32,
 }
 
 #[derive(Clone)]
@@ -74,12 +67,7 @@ impl Db {
     pub(crate) fn from_conn(conn: Connection, prepared_restore: bool) -> Self {
         let versions = Arc::new(cache::DbVersions::default());
         versions.install_hook(&conn);
-        Self {
-            conn: Arc::new(Mutex::new(conn)),
-            versions,
-            cache: Arc::new(RwLock::new(cache::DbCache::default())),
-            prepared_restore,
-        }
+        Self { conn: Arc::new(Mutex::new(conn)), versions, cache: Arc::new(RwLock::new(cache::DbCache::default())), prepared_restore }
     }
 
     fn init_db(conn: Connection) -> AppResult<Self> {
@@ -91,11 +79,8 @@ impl Db {
     }
 
     pub fn open(path: &Path) -> AppResult<Self> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| AppError::Internal(format!("创建数据目录失败: {e}")))?;
+        if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| AppError::Internal(format!("创建数据目录失败: {e}")))?;
         }
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -121,10 +106,7 @@ impl Db {
         let lock_started = std::time::Instant::now();
         #[cfg(test)]
         bench::bump_db_call();
-        let guard = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::Internal("数据库锁损坏".to_string()))?;
+        let guard = self.conn.lock().map_err(|_| AppError::Internal("数据库锁损坏".to_string()))?;
         #[cfg(test)]
         bench::record_lock_wait(lock_started.elapsed());
         f(&guard)
@@ -134,22 +116,12 @@ impl Db {
         self.with_conn(|conn| {
             conn.execute_batch(MIGRATIONS_TABLE_SQL)?;
             for (version, name, sql) in MIGRATIONS {
-                let exists: bool = conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM _migrations WHERE version = ?1)",
-                    params![version],
-                    |row| row.get(0),
-                )?;
-                if !exists {
+                if !exists_row(conn, "SELECT EXISTS(SELECT 1 FROM _migrations WHERE version = ?1)", params![version])? {
                     // Pre-0018 scripts manage their own rebuild transactions; 0018+ commit atomically.
                     let tx = (*version >= 18).then(|| conn.unchecked_transaction()).transpose()?;
                     conn.execute_batch(sql)?;
-                    conn.execute(
-                        "INSERT INTO _migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                        params![version, name, now_iso()],
-                    )?;
-                    if let Some(tx) = tx {
-                        tx.commit()?;
-                    }
+                    conn.execute("INSERT INTO _migrations (version, name, applied_at) VALUES (?1, ?2, ?3)", params![version, name, now_iso()])?;
+                    if let Some(tx) = tx { tx.commit()?; }
                     tracing::info!(version, name, "applied sqlite migration");
                 }
             }
@@ -162,53 +134,34 @@ impl Db {
         let now = now_iso();
         self.with_conn(|conn| {
             for role in ["chat", "memory", "image"] {
-                conn.execute(
-                    "INSERT OR IGNORE INTO model_roles (role, provider_id, model, updated_at) VALUES (?1, NULL, NULL, ?2)",
-                    params![role, now],
-                )?;
+                conn.execute("INSERT OR IGNORE INTO model_roles (role, provider_id, model, updated_at) VALUES (?1, NULL, NULL, ?2)", params![role, now])?;
             }
-
             conn.execute(
-                "INSERT OR IGNORE INTO channels
-                 (id, kind, name, enabled, status, account_label, summary, secret_or_endpoint, secondary_label, secondary_value, proxy_url, last_error, updated_at)
-                 VALUES
-                 ('ch-web', 'web', 'Web 内置对话', 1, 'connected', '当前控制台内置渠道',
-                  '与外部聊天平台平级的第一渠道，直接共用同一套对话与模型网关。', '同源 Cookie 会话（无需额外配置）', NULL, NULL, NULL, NULL, ?1)",
+                "INSERT OR IGNORE INTO channels \
+                 (id, kind, name, enabled, status, account_label, summary, secret_or_endpoint, secondary_label, secondary_value, proxy_url, last_error, updated_at) \
+                 VALUES ('ch-web', 'web', 'Web 内置对话', 1, 'connected', '当前控制台内置渠道', \
+                 '与外部聊天平台平级的第一渠道，直接共用同一套对话与模型网关。', '同源 Cookie 会话（无需额外配置）', NULL, NULL, NULL, NULL, ?1)",
                 params![now],
             )?;
-
-            let ext_channel_count: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM channels WHERE kind != 'web'",
-                [],
-                |r| r.get(0),
-            )?;
-            let seeded_flag: Option<String> = query_opt(
-                conn,
-                "SELECT value FROM settings WHERE key = 'channels_initial_seeded'",
-                [],
-                |r| r.get(0),
-            )?;
+            let ext_channel_count: i64 = conn.query_row("SELECT COUNT(*) FROM channels WHERE kind != 'web'", [], |r| r.get(0))?;
+            let seeded_flag: Option<String> = query_opt(conn, "SELECT value FROM settings WHERE key = 'channels_initial_seeded'", [], |r| r.get(0))?;
             if ext_channel_count == 0 && seeded_flag.is_none() {
                 conn.execute(
-                    "INSERT OR IGNORE INTO channels
-                     (id, kind, name, enabled, status, account_label, summary, secret_or_endpoint, secondary_label, secondary_value, proxy_url, last_error, updated_at)
-                     VALUES
-                     ('ch-telegram', 'telegram', 'Telegram', 0, 'disconnected', '未配置 Bot', '', '', NULL, '', NULL, NULL, ?1),
+                    "INSERT OR IGNORE INTO channels \
+                     (id, kind, name, enabled, status, account_label, summary, secret_or_endpoint, secondary_label, secondary_value, proxy_url, last_error, updated_at) \
+                     VALUES \
+                     ('ch-telegram', 'telegram', 'Telegram', 0, 'disconnected', '未配置 Bot', '', '', NULL, '', NULL, NULL, ?1), \
                      ('ch-qq', 'qq', 'QQ（OneBot 11）', 0, 'disconnected', '未连接', '', 'ws://127.0.0.1:3001', 'Access Token', '', NULL, NULL, ?1)",
                     params![now],
                 )?;
-                conn.execute(
-                    "INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('channels_initial_seeded', '1', ?1)",
-                    params![now],
-                )?;
+                conn.execute("INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES ('channels_initial_seeded', '1', ?1)", params![now])?;
             }
-
             let conv_count: i64 = conn.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get(0))?;
             if conv_count == 0 {
                 let participants = serde_json::to_string(&["你", "BeBot"])?;
                 conn.execute(
-                    "INSERT INTO conversations
-                     (id, channel, external_id, title, is_group, participants_json, last_message_preview, created_at, updated_at)
+                    "INSERT INTO conversations \
+                     (id, channel, external_id, title, is_group, participants_json, last_message_preview, created_at, updated_at) \
                      VALUES ('conv-web-default', 'web', 'default', '网页私聊', 0, ?1, '在「连接」配置大模型后，随时可以直接聊。', ?2, ?2)",
                     params![participants, now],
                 )?;
@@ -221,24 +174,16 @@ impl Db {
 
     pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
         let ver = self.versions.settings.load(Ordering::Acquire);
-        if let Ok(guard) = self.cache.read()
-            && guard.settings.0 == ver
-            && let Some(map) = &guard.settings.1
-        {
+        if let Ok(guard) = self.cache.read() && guard.settings.0 == ver && let Some(map) = &guard.settings.1 {
             return Ok(map.get(key).cloned());
         }
-
         let (loaded_ver, map) = self.with_conn(|conn| {
             let v = self.versions.settings.load(Ordering::Acquire);
-            let rows = query_vec(conn, "SELECT key, value FROM settings", [], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
+            let rows = query_vec(conn, "SELECT key, value FROM settings", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
             Ok((v, rows.into_iter().collect::<HashMap<_, _>>()))
         })?;
         let out = map.get(key).cloned();
-        if let Ok(mut guard) = self.cache.write()
-            && self.versions.settings.load(Ordering::Acquire) == loaded_ver
-        {
+        if let Ok(mut guard) = self.cache.write() && self.versions.settings.load(Ordering::Acquire) == loaded_ver {
             guard.settings = (loaded_ver, Some(map));
         }
         Ok(out)
@@ -248,10 +193,9 @@ impl Db {
         let now = now_iso();
         self.with_conn(|conn| {
             conn.prepare_cached(
-                "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+                "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3) \
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-            )?
-            .execute(params![key, value, now])?;
+            )?.execute(params![key, value, now])?;
             Ok(())
         })
     }
@@ -267,21 +211,13 @@ impl Db {
 
     pub fn validate_session(&self, token: &str) -> AppResult<bool> {
         let ver = self.versions.sessions.load(Ordering::Acquire);
-        if let Ok(guard) = self.cache.read()
-            && guard.sessions.0 == ver
-            && let Some(map) = &guard.sessions.1
-        {
+        if let Ok(guard) = self.cache.read() && guard.sessions.0 == ver && let Some(map) = &guard.sessions.1 {
             return match map.get(token) {
                 Some((raw, parsed)) if session_entry_valid(raw, *parsed) => Ok(true),
                 None => Ok(false),
-                Some(_) => {
-                    drop(guard);
-                    let _ = self.delete_session(token);
-                    Ok(false)
-                }
+                Some(_) => { drop(guard); let _ = self.delete_session(token); Ok(false) }
             };
         }
-
         let (loaded_ver, map) = self.with_conn(|conn| {
             let v = self.versions.sessions.load(Ordering::Acquire);
             let rows = query_vec(conn, "SELECT token, expires_at FROM sessions", [], |r| {
@@ -292,94 +228,72 @@ impl Db {
             Ok((v, rows.into_iter().collect::<HashMap<_, _>>()))
         })?;
         let status = map.get(token).map(|(raw, parsed)| session_entry_valid(raw, *parsed));
-        if let Ok(mut guard) = self.cache.write()
-            && self.versions.sessions.load(Ordering::Acquire) == loaded_ver
-        {
+        if let Ok(mut guard) = self.cache.write() && self.versions.sessions.load(Ordering::Acquire) == loaded_ver {
             guard.sessions = (loaded_ver, Some(map));
         }
         match status {
             Some(true) => Ok(true),
-            Some(false) => {
-                let _ = self.delete_session(token);
-                Ok(false)
-            }
+            Some(false) => { let _ = self.delete_session(token); Ok(false) }
             None => Ok(false),
         }
     }
 
     pub fn delete_session(&self, token: &str) -> AppResult<()> {
-        self.with_conn(|conn| {
-            conn.execute("DELETE FROM sessions WHERE token = ?1", params![token])?;
-            Ok(())
-        })
+        self.with_conn(|conn| { conn.execute("DELETE FROM sessions WHERE token = ?1", params![token])?; Ok(()) })
     }
 
     pub fn delete_all_sessions(&self) -> AppResult<()> {
-        self.with_conn(|conn| {
-            conn.execute("DELETE FROM sessions", [])?;
-            Ok(())
-        })
+        self.with_conn(|conn| { conn.execute("DELETE FROM sessions", [])?; Ok(()) })
     }
 
     pub fn collect_system_counts(&self) -> AppResult<SystemCounts> {
         self.with_conn(|conn| {
-            let count = |table: &str| -> rusqlite::Result<i32> {
-                conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
-            };
+            let count = |t: &str| conn.query_row(&format!("SELECT COUNT(*) FROM {t}"), [], |r| r.get::<_, i32>(0));
             Ok(SystemCounts {
-                conversations: count("conversations")?,
-                messages: count("messages")?,
-                people: count("people")?,
-                lore: count("group_lore")?,
-                episodes: count("episodes")?,
-                routines: count("routines")?,
+                conversations: count("conversations")?, messages: count("messages")?, people: count("people")?,
+                lore: count("group_lore")?, episodes: count("episodes")?, routines: count("routines")?,
             })
         })
     }
 
     /// Create an atomic online SQLite snapshot file safe under WAL mode via `VACUUM INTO`.
     pub fn backup_to_path(&self, dest: &Path) -> AppResult<()> {
-        if dest.exists() {
-            let _ = std::fs::remove_file(dest);
-        }
-        let path_str = dest
-            .to_str()
-            .ok_or_else(|| AppError::Internal("备份路径包含无效字符".to_string()))?;
-        let escaped = path_str.replace('\'', "''");
-        self.with_conn(|conn| {
-            conn.execute(&format!("VACUUM INTO '{escaped}'"), [])?;
-            Ok(())
-        })
+        if dest.exists() { let _ = std::fs::remove_file(dest); }
+        let escaped = dest.to_str().ok_or_else(|| AppError::Internal("备份路径包含无效字符".to_string()))?.replace('\'', "''");
+        self.with_conn(|conn| { conn.execute(&format!("VACUUM INTO '{escaped}'"), [])?; Ok(()) })
     }
 }
 
 fn session_entry_valid(raw: &str, parsed: Option<DateTime<Utc>>) -> bool {
-    match parsed {
-        Some(dt) => dt > Utc::now(),
-        None => raw > now_iso().as_str(),
-    }
+    match parsed { Some(dt) => dt > Utc::now(), None => raw > now_iso().as_str() }
 }
 
-pub fn now_iso() -> String {
-    Utc::now().to_rfc3339()
+pub fn now_iso() -> String { Utc::now().to_rfc3339() }
+
+pub(crate) fn trim_opt(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+pub(crate) fn exists_row(conn: &Connection, sql: &str, params: impl rusqlite::Params) -> AppResult<bool> {
+    Ok(conn.query_row(sql, params, |r| r.get::<_, i64>(0))? != 0)
+}
+
+pub(crate) fn delete_by_id(conn: &Connection, sql: &str, params: impl rusqlite::Params, missing_msg: &str) -> AppResult<()> {
+    if conn.execute(sql, params)? == 0 {
+        return Err(AppError::NotFound(missing_msg.to_string()));
+    }
+    Ok(())
 }
 
 pub(crate) fn query_vec<T, P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-    f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    conn: &Connection, sql: &str, params: P, f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> AppResult<Vec<T>> {
     let mut stmt = conn.prepare_cached(sql)?;
-    let rows = stmt.query_map(params, f)?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    Ok(stmt.query_map(params, f)?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
 pub(crate) fn query_opt<T, P: rusqlite::Params>(
-    conn: &Connection,
-    sql: &str,
-    params: P,
-    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    conn: &Connection, sql: &str, params: P, f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> AppResult<Option<T>> {
     let mut stmt = conn.prepare_cached(sql)?;
     Ok(stmt.query_row(params, f).optional()?)
@@ -387,22 +301,14 @@ pub(crate) fn query_opt<T, P: rusqlite::Params>(
 
 pub(crate) fn parse_json_or_default<T: serde::de::DeserializeOwned + Default>(raw: &str) -> T {
     let t = raw.trim();
-    if t.is_empty() || t == "[]" || t == "{}" {
-        return T::default();
-    }
+    if t.is_empty() || t == "[]" || t == "{}" { return T::default(); }
     serde_json::from_str(t).unwrap_or_default()
 }
 
 pub fn format_display_time_with_today(iso: &str, today: NaiveDate) -> String {
-    let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else {
-        return iso.to_string();
-    };
+    let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else { return iso.to_string() };
     let local = parsed.with_timezone(&Local);
-    if local.date_naive() == today {
-        local.format("%H:%M").to_string()
-    } else {
-        local.format("%m/%d %H:%M").to_string()
-    }
+    local.format(if local.date_naive() == today { "%H:%M" } else { "%m/%d %H:%M" }).to_string()
 }
 
 pub fn format_display_time(iso: &str) -> String {
@@ -420,11 +326,7 @@ pub(crate) mod bench {
     static LOCK_WAIT_NANOS: AtomicU64 = AtomicU64::new(0);
 
     #[derive(Debug, Clone, Copy, Default)]
-    pub struct Snapshot {
-        pub db_calls: u64,
-        pub rows_mapped: u64,
-        pub lock_wait_nanos: u64,
-    }
+    pub struct Snapshot { pub db_calls: u64, pub rows_mapped: u64, pub lock_wait_nanos: u64 }
 
     pub fn reset() {
         DB_CALLS.store(0, Ordering::SeqCst);
@@ -468,17 +370,11 @@ pub(crate) mod bench_data {
     }
 
     pub struct BenchDataset {
-        pub web_conversation_id: String,
-        pub big_conversation_id: String,
-        pub target_lore_conversation_id: String,
-        pub target_lore_id: String,
-        pub target_lore_phrase: String,
-        pub target_lore_group: String,
-        pub target_episode_id: String,
-        pub target_episode_title: String,
-        pub person_id: String,
-        pub person_name: String,
-        pub identity_handle: String,
+        pub web_conversation_id: String, pub big_conversation_id: String,
+        pub target_lore_conversation_id: String, pub target_lore_id: String,
+        pub target_lore_phrase: String, pub target_lore_group: String,
+        pub target_episode_id: String, pub target_episode_title: String,
+        pub person_id: String, pub person_name: String, pub identity_handle: String,
         pub messages: usize,
     }
 
@@ -490,9 +386,7 @@ pub(crate) mod bench_data {
             let (web_conv, big_conv) = ("bench-web".to_string(), "bench-group-0".to_string());
             {
                 let mut stmt = tx.prepare(
-                    "INSERT INTO conversations
-                     (id, channel, channel_account_id, external_id, title, is_group, participants_json,
-                      last_message_preview, created_at, updated_at)
+                    "INSERT INTO conversations (id, channel, channel_account_id, external_id, title, is_group, participants_json, last_message_preview, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, '[]', '', ?7, ?7)",
                 )?;
                 stmt.execute(params![web_conv, "web", "ch-web", web_conv, "基准网页对话", 0, iso(0)])?;
@@ -500,20 +394,13 @@ pub(crate) mod bench_data {
                     stmt.execute(params![format!("bench-group-{n}"), "telegram", Option::<String>::None, format!("tg-bench-{n}"), format!("基准群聊{n}"), 1, iso(0)])?;
                 }
             }
-
             {
                 let mut person = tx.prepare(
-                    "INSERT INTO people (id, name, nickname, relationship, summary, traits_json, last_seen_at, created_at, updated_at)
+                    "INSERT INTO people (id, name, nickname, relationship, summary, traits_json, last_seen_at, created_at, updated_at) \
                      VALUES (?1, ?2, ?3, '常驻群友', ?4, '[\"基准标签A\",\"基准标签B\"]', ?5, ?5, ?5)",
                 )?;
-                let mut ident = tx.prepare(
-                    "INSERT INTO person_identities (id, person_id, channel, handle, display_name, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                )?;
-                let mut memory = tx.prepare(
-                    "INSERT INTO person_memories (id, person_id, event_date, event_text, source_label, conversation_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4, 'bench', ?5, ?6)",
-                )?;
+                let mut ident = tx.prepare("INSERT INTO person_identities (id, person_id, channel, handle, display_name, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?;
+                let mut memory = tx.prepare("INSERT INTO person_memories (id, person_id, event_date, event_text, source_label, conversation_id, created_at) VALUES (?1, ?2, ?3, ?4, 'bench', ?5, ?6)")?;
                 for i in 0..PEOPLE {
                     let pid = format!("bench-person-{i}");
                     person.execute(params![pid, format!("基准成员{i}"), format!("nick{i}"), format!("合成的成员简介 {i}"), iso(10_000 + i as i64)])?;
@@ -526,33 +413,23 @@ pub(crate) mod bench_data {
                     }
                 }
             }
-
             {
-                let mut lore = tx.prepare(
-                    "INSERT INTO group_lore (id, group_name, channel, phrase, meaning, origin, created_at, updated_at, conversation_id)
-                     VALUES (?1, ?2, 'telegram', ?3, ?4, NULL, ?5, ?5, ?6)",
-                )?;
+                let mut lore = tx.prepare("INSERT INTO group_lore (id, group_name, channel, phrase, meaning, origin, created_at, updated_at, conversation_id) VALUES (?1, ?2, 'telegram', ?3, ?4, NULL, ?5, ?5, ?6)")?;
                 for i in 0..LORE_ROWS {
                     let n = i % GROUP_CONVERSATIONS;
                     lore.execute(params![format!("bench-lore-{i}"), format!("基准群聊{n}"), format!("群梗{i}"), format!("群梗 {i} 的合成含义"), iso(40_000 + i as i64), format!("bench-group-{n}")])?;
                 }
-                let mut ep = tx.prepare(
-                    "INSERT INTO episodes (id, title, scope_label, channel, status, summary, created_at, updated_at, conversation_id)
-                     VALUES (?1, ?2, '基准范围', 'telegram', ?3, ?4, ?5, ?5, ?6)",
-                )?;
+                let mut ep = tx.prepare("INSERT INTO episodes (id, title, scope_label, channel, status, summary, created_at, updated_at, conversation_id) VALUES (?1, ?2, '基准范围', 'telegram', ?3, ?4, ?5, ?5, ?6)")?;
                 for i in 0..EPISODE_ROWS {
                     let n = i % GROUP_CONVERSATIONS;
                     ep.execute(params![format!("bench-ep-{i}"), format!("话题{i}"), if i % 2 == 0 { "open" } else { "resolved" }, format!("话题 {i} 的合成摘要"), iso(50_000 + i as i64), format!("bench-group-{n}")])?;
                 }
             }
-
             let mut total_messages = 0usize;
             {
                 let mut stmt = tx.prepare(
-                    "INSERT INTO messages
-                     (id, conversation_id, external_id, sender_role, sender_name, sender_handle, content,
-                      memory_refs_json, tool_calls_json, attachments_json, reply_to_json, created_at, seq,
-                      delivery_status, delivery_detail)
+                    "INSERT INTO messages (id, conversation_id, external_id, sender_role, sender_name, sender_handle, content, \
+                     memory_refs_json, tool_calls_json, attachments_json, reply_to_json, created_at, seq, delivery_status, delivery_detail) \
                      VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, '[]', '[]', '[]', NULL, ?7, ?8, NULL, NULL)",
                 )?;
                 for j in 0..BIG_MESSAGES {
@@ -578,21 +455,13 @@ pub(crate) mod bench_data {
             }
             tx.commit()?;
             Ok(BenchDataset {
-                web_conversation_id: web_conv,
-                big_conversation_id: big_conv.clone(),
-                target_lore_conversation_id: big_conv,
-                target_lore_id: "bench-lore-0".into(),
-                target_lore_phrase: "群梗0".into(),
-                target_lore_group: "基准群聊0".into(),
-                target_episode_id: "bench-ep-0".into(),
-                target_episode_title: "话题0".into(),
-                person_id: "bench-person-0".into(),
-                person_name: "基准成员0".into(),
-                identity_handle: "tg-bench-0".into(),
+                web_conversation_id: web_conv, big_conversation_id: big_conv.clone(), target_lore_conversation_id: big_conv,
+                target_lore_id: "bench-lore-0".into(), target_lore_phrase: "群梗0".into(), target_lore_group: "基准群聊0".into(),
+                target_episode_id: "bench-ep-0".into(), target_episode_title: "话题0".into(),
+                person_id: "bench-person-0".into(), person_name: "基准成员0".into(), identity_handle: "tg-bench-0".into(),
                 messages: total_messages,
             })
-        })
-        .expect("seed bench dataset")
+        }).expect("seed bench dataset")
     }
 }
 
@@ -615,44 +484,30 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
-        fn file(&self, name: &str) -> std::path::PathBuf {
-            self.0.join(name)
-        }
+        fn file(&self, name: &str) -> std::path::PathBuf { self.0.join(name) }
     }
     impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
     }
 
+    fn exec_batch(db: &Db, sql: &str) { db.with_conn(|c| { c.execute_batch(sql)?; Ok(()) }).unwrap(); }
+    fn q1<T: rusqlite::types::FromSql>(db: &Db, sql: &str, p: impl rusqlite::Params) -> T {
+        db.with_conn(|c| Ok(c.query_row(sql, p, |r| r.get(0))?)).unwrap()
+    }
     fn seed_legacy_db(path: &Path, take_migrations: usize, applied_at: &str, seed_sql: impl FnOnce(&Connection)) {
         let conn = Connection::open(path).unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
         conn.execute_batch(MIGRATIONS_TABLE_SQL).unwrap();
-        for (version, name, sql) in MIGRATIONS.iter().take(take_migrations) {
+        for (v, name, sql) in MIGRATIONS.iter().take(take_migrations) {
             conn.execute_batch(sql).unwrap();
-            conn.execute(
-                "INSERT INTO _migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                params![version, name, applied_at],
-            )
-            .unwrap();
+            conn.execute("INSERT INTO _migrations (version, name, applied_at) VALUES (?1, ?2, ?3)", params![v, name, applied_at]).unwrap();
         }
         seed_sql(&conn);
     }
 
-    fn model(id: &str) -> ModelConfigDto {
-        ModelConfigDto::conservative_gpt56_sol(id, "manual")
-    }
-    fn named_model(id: &str, display_name: &str) -> ModelConfigDto {
-        let mut m = model(id);
-        m.display_name = display_name.into();
-        m
-    }
-    fn disabled_model(id: &str) -> ModelConfigDto {
-        let mut m = model(id);
-        m.enabled = false;
-        m
-    }
+    fn model(id: &str) -> ModelConfigDto { ModelConfigDto::conservative_gpt56_sol(id, "manual") }
+    fn named_model(id: &str, display_name: &str) -> ModelConfigDto { let mut m = model(id); m.display_name = display_name.into(); m }
+    fn disabled_model(id: &str) -> ModelConfigDto { let mut m = model(id); m.enabled = false; m }
     fn add_openai(db: &Db, name: &str, models: &[ModelConfigDto]) -> AppResult<ProviderRecord> {
         db.create_provider(name, ProviderProtocol::OpenaiCompletions, "https://example.com/v1", "sk-1", models)
     }
@@ -662,14 +517,12 @@ mod tests {
     fn role_of(db: &Db, role: ModelRole) -> ModelRoleDto {
         db.list_model_roles().unwrap().into_iter().find(|r| r.role == role).unwrap()
     }
-    fn chat_role(db: &Db) -> ModelRoleDto {
-        role_of(db, ModelRole::Chat)
-    }
+    fn chat_role(db: &Db) -> ModelRoleDto { role_of(db, ModelRole::Chat) }
     fn image_attachment(name: &str) -> AttachmentDto {
         AttachmentDto { url: format!("/api/media/{name}"), mime_type: "image/png".into(), filename: name.into(), size_bytes: 42 }
     }
     fn delivery_detail(db: &Db, msg_id: &str) -> Option<String> {
-        db.with_conn(|c| Ok(c.query_row("SELECT delivery_detail FROM messages WHERE id = ?1", params![msg_id], |r| r.get(0))?)).unwrap()
+        q1(db, "SELECT delivery_detail FROM messages WHERE id = ?1", params![msg_id])
     }
     fn seed_merge_pair(db: &Db) -> (PersonDto, PersonDto) {
         let target = db.create_person("阿强", Some("强哥"), "群友", "喜欢摸鱼", &["摸鱼".into()]).unwrap();
@@ -688,41 +541,24 @@ mod tests {
             conn.execute("INSERT INTO _migrations VALUES (?1, ?2, 't')", params![version, name]).unwrap();
         }
         conn.execute_batch(
-            "INSERT INTO conversations (id, channel, title, is_group, created_at, updated_at) VALUES
-                ('dm', 'qq', 'shared', 0, 't', 't'), ('group', 'qq', 'shared', 1, 't', 't');
-             INSERT INTO messages (id, conversation_id, sender_role, sender_name, content, created_at, delivery_status, seq)
-                VALUES ('legacy', 'group', 'assistant', 'bot', 'fixture', 't', 'sent', 1);
-             INSERT INTO group_lore (id, group_name, channel, phrase, meaning, created_at, updated_at, conversation_id) VALUES
-                ('private', 'shared', 'qq', 'x', 'fixture', 't', 't', 'dm'),
-                ('valid', 'shared', 'qq', 'y', 'fixture', 't', 't', 'group');",
+            "INSERT INTO conversations (id, channel, title, is_group, created_at, updated_at) VALUES ('dm', 'qq', 'shared', 0, 't', 't'), ('group', 'qq', 'shared', 1, 't', 't');
+             INSERT INTO messages (id, conversation_id, sender_role, sender_name, content, created_at, delivery_status, seq) VALUES ('legacy', 'group', 'assistant', 'bot', 'fixture', 't', 'sent', 1);
+             INSERT INTO group_lore (id, group_name, channel, phrase, meaning, created_at, updated_at, conversation_id) VALUES ('private', 'shared', 'qq', 'x', 'fixture', 't', 't', 'dm'), ('valid', 'shared', 'qq', 'y', 'fixture', 't', 't', 'group');",
         ).unwrap();
         let db = Db::from_conn(conn, false);
         for (version, table, column) in [(18, "messages", "delivered_at"), (19, "group_lore", "private_source")] {
-            db.with_conn(|c| {
-                c.execute_batch(&format!(
-                    "CREATE TEMP TRIGGER interrupt BEFORE INSERT ON _migrations WHEN NEW.version = {version}
-                     BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END;"
-                ))?;
-                Ok(())
-            }).unwrap();
+            exec_batch(&db, &format!("CREATE TEMP TRIGGER interrupt BEFORE INSERT ON _migrations WHEN NEW.version = {version} BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END;"));
             assert!(db.run_migrations().unwrap_err().to_string().contains("simulated interruption"));
-            db.with_conn(|c| {
-                assert_eq!(c.query_row("SELECT max(version) FROM _migrations", [], |r| r.get::<_, i32>(0))?, version - 1);
-                assert!(!c.query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, column], |r| r.get::<_, bool>(0))?);
-                c.execute_batch("DROP TRIGGER interrupt;")?;
-                Ok(())
-            }).unwrap();
+            assert_eq!(q1::<i32>(&db, "SELECT max(version) FROM _migrations", []), version - 1);
+            assert!(!q1::<bool>(&db, "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, column]));
+            exec_batch(&db, "DROP TRIGGER interrupt;");
         }
         db.run_migrations().unwrap();
         db.run_migrations().unwrap();
-        db.with_conn(|c| {
-            assert!(c.query_row("SELECT delivered_at IS NULL AND content = 'fixture' FROM messages WHERE id = 'legacy'", [], |r| r.get::<_, bool>(0))?);
-            assert_eq!(c.query_row("SELECT count(*) FROM group_lore", [], |r| r.get::<_, i32>(0))?, 2);
-            Ok(())
-        }).unwrap();
+        assert!(q1::<bool>(&db, "SELECT delivered_at IS NULL AND content = 'fixture' FROM messages WHERE id = 'legacy'", []));
+        assert_eq!(q1::<i32>(&db, "SELECT count(*) FROM group_lore", []), 2);
         let visible = db.list_lore().unwrap();
-        assert_eq!(visible.len(), 1);
-        assert_eq!(visible[0].id, "valid");
+        assert_eq!((visible.len(), visible[0].id.as_str()), (1, "valid"));
     }
 
     #[test]
@@ -732,23 +568,18 @@ mod tests {
         let old = "2026-12-01T00:00:00+00:00";
         seed_legacy_db(&path, 16, old, |conn| {
             conn.execute(
-                "INSERT INTO episodes (id, title, scope_label, channel, status, summary, created_at, updated_at, conversation_id)
-                 VALUES ('ep-open', '旧进行中', '网页私聊', 'web', 'open', '', ?1, ?1, 'conv-legacy'),
-                        ('ep-resolved', '旧已完结', '网页私聊', 'web', 'resolved', '', ?1, ?1, 'conv-legacy')",
+                "INSERT INTO episodes (id, title, scope_label, channel, status, summary, created_at, updated_at, conversation_id) \
+                 VALUES ('ep-open', '旧进行中', '网页私聊', 'web', 'open', '', ?1, ?1, 'conv-legacy'), ('ep-resolved', '旧已完结', '网页私聊', 'web', 'resolved', '', ?1, ?1, 'conv-legacy')",
                 params![old],
             ).unwrap();
         });
-
         let db = Db::open(&path).unwrap();
         let legacy_statuses: Vec<String> = db.with_conn(|c| query_vec(c, "SELECT status FROM episodes ORDER BY id", [], |r| r.get(0))).unwrap();
         assert_eq!(legacy_statuses, vec!["open", "resolved"]);
-
-        let transitioned = db.with_conn(|c| Db::refresh_stale_episodes_conn(c, Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap())).unwrap();
-        assert_eq!(transitioned, 1);
+        assert_eq!(db.with_conn(|c| Db::refresh_stale_episodes_conn(c, Utc.with_ymd_and_hms(2026, 12, 21, 0, 0, 0).unwrap())).unwrap(), 1);
         let migrated = db.list_episodes().unwrap();
         assert_eq!(migrated.len(), 2);
-        assert!(migrated.iter().any(|ep| ep.status == EpisodeStatus::Stale));
-        assert!(migrated.iter().any(|ep| ep.status == EpisodeStatus::Resolved));
+        assert!(migrated.iter().any(|ep| ep.status == EpisodeStatus::Stale) && migrated.iter().any(|ep| ep.status == EpisodeStatus::Resolved));
 
         let upsert = |title: &str, summary: &str, reopen: bool| {
             db.with_conn(|c| Db::upsert_episode_from_digest_conn_with_reopen(c, title, "网页私聊", (ChannelKind::Web, "conv-legacy"), EpisodeStatus::Open, summary, reopen)).unwrap().status
@@ -762,11 +593,9 @@ mod tests {
     fn migrations_seed_and_crud_work() {
         let db = Db::open_in_memory().unwrap();
         assert_eq!((db.list_channels().unwrap().len(), db.list_model_roles().unwrap().len(), db.list_conversations().unwrap().len()), (3, 3, 1));
-
         let prov = db.create_provider("Test Gateway", ProviderProtocol::OpenaiCompletions, "https://example.com/v1", "sk-test-secret-1234", &[model("gpt-4.1-mini")]).unwrap();
         assert!(prov.to_dto().api_key_masked.contains("••••••") && !prov.to_dto().api_key_masked.contains("secret"));
         assert_eq!(db.resolve_role_target(ModelRole::Chat).unwrap().unwrap().1, "gpt-4.1-mini");
-
         let conv = db.create_web_conversation(Some("测试对话")).unwrap();
         assert_eq!(db.append_message(&conv.id, None, "user", "你", "你好呀").unwrap().content, "你好呀");
         assert_eq!(db.list_messages(&conv.id, 10).unwrap().len(), 1);
@@ -778,10 +607,9 @@ mod tests {
         let db_path = tmp.file("legacy.db");
         seed_legacy_db(&db_path, 3, "2026-12-09T00:00:00Z", |conn| {
             conn.execute_batch(
-                "INSERT INTO providers (id, name, protocol, base_url, api_key, status, models_json, created_at, updated_at)
+                "INSERT INTO providers (id, name, protocol, base_url, api_key, status, models_json, created_at, updated_at) \
                  VALUES ('prov-legacy', 'Legacy', 'openai', 'https://api.example.com/v1', 'sk-123456789', 'connected', '[\"gpt-4o\"]', '2026-12-09T00:00:00Z', '2026-12-09T00:00:00Z');
-                 INSERT INTO model_roles (role, provider_id, model, updated_at)
-                 VALUES ('chat', 'prov-legacy', 'gpt-4o', '2026-12-09T00:00:00Z');",
+                 INSERT INTO model_roles (role, provider_id, model, updated_at) VALUES ('chat', 'prov-legacy', 'gpt-4o', '2026-12-09T00:00:00Z');",
             ).unwrap();
         });
         let db = Db::open(&db_path).unwrap();
@@ -797,18 +625,13 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let group_a = db.upsert_external_conversation(ChannelKind::Qq, "group:10001", "摸鱼一班", true, "阿强").unwrap();
         let group_b = db.upsert_external_conversation(ChannelKind::Qq, "group:10002", "桌游二班", true, "小红").unwrap();
-        for (conv, name, account, text) in [
-            (&group_a, "阿强", "111", "今天摸鱼"),
-            (&group_a, "小红", "222", "我也来"),
-            (&group_b, "改名的小红", "222", "周末桌游吗"),
-        ] {
+        for (conv, name, account, text) in [(&group_a, "阿强", "111", "今天摸鱼"), (&group_a, "小红", "222", "我也来"), (&group_b, "改名的小红", "222", "周末桌游吗")] {
             db.append_message_with_handle(&conv.id, None, "user", name, Some(account), text).unwrap();
         }
         let aqiang = db.create_person("阿强", None, "群友", "喜欢摸鱼", &[]).unwrap();
         db.link_person_identity(&aqiang.id, ChannelKind::Qq, "111", "阿强").unwrap();
         let xiaohong = db.create_person("小红", None, "群友", "喜欢桌游", &[]).unwrap();
         db.link_person_identity(&xiaohong.id, ChannelKind::Qq, "222", "小红").unwrap();
-
         db.create_lore("摸鱼一班", ChannelKind::Qq, "带薪拉屎", "摸鱼黑话", None, Some(&group_a.id)).unwrap();
         db.create_lore("桌游二班", ChannelKind::Qq, "开局背刺", "桌游梗", None, Some(&group_b.id)).unwrap();
         db.create_episode("周五聚餐", "摸鱼一班", ChannelKind::Qq, EpisodeStatus::Open, "定在周五晚上", Some(&group_a.id)).unwrap();
@@ -834,11 +657,9 @@ mod tests {
         let people = db.list_people().unwrap();
         assert_eq!((people.len(), people[0].name.as_str()), (1, "小红"));
         let lore = db.list_lore().unwrap();
-        assert_eq!(lore.len(), 2);
-        assert!(lore.iter().any(|i| i.group_name == "桌游二班") && lore.iter().any(|i| i.id == linked_lore.id && i.source_missing));
+        assert!(lore.len() == 2 && lore.iter().any(|i| i.group_name == "桌游二班") && lore.iter().any(|i| i.id == linked_lore.id && i.source_missing));
         let eps = db.list_episodes().unwrap();
-        assert_eq!(eps.len(), 2);
-        assert!(eps.iter().any(|i| i.scope_label == "桌游二班") && eps.iter().any(|i| i.id == linked_ep.id && i.source_missing));
+        assert!(eps.len() == 2 && eps.iter().any(|i| i.scope_label == "桌游二班") && eps.iter().any(|i| i.id == linked_ep.id && i.source_missing));
     }
 
     #[test]
@@ -872,13 +693,9 @@ mod tests {
             db.append_message_with_handle(&c.id, None, "user", name, Some(handle), "测试正文").unwrap();
         }
         db.append_message_with_refs(&qq.id, None, "assistant", "BeBot", "仅引用", &[MemoryRefDto { id: mentioned.id.clone(), kind: "person".into(), title: "只被提到".into(), snippet: String::new() }], &[], None).unwrap();
-        for p in [&exclusive, &event_only] {
-            db.append_person_memory(&p.id, "2026-01-01", "所选会话事件", None, Some(&qq.id)).unwrap();
-        }
+        for p in [&exclusive, &event_only] { db.append_person_memory(&p.id, "2026-01-01", "所选会话事件", None, Some(&qq.id)).unwrap(); }
 
-        for id in [&qq.id, &tg.id] {
-            assert!(db.find_related_memory_ids(std::slice::from_ref(id)).unwrap().person_ids.is_empty());
-        }
+        for id in [&qq.id, &tg.id] { assert!(db.find_related_memory_ids(std::slice::from_ref(id)).unwrap().person_ids.is_empty()); }
         let selection = [format!(" {} ", qq.id), tg.id, tg_group.id, qq.id, "missing".into()];
         let preview = db.find_related_memory_ids(&selection).unwrap();
         assert_eq!(preview.person_ids, std::slice::from_ref(&exclusive.id));
@@ -895,14 +712,12 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let target = db.upsert_external_conversation(ChannelKind::Qq, "group:10001", "所选群", true, "测试").unwrap();
         let other = db.create_web_conversation(Some("保留会话")).unwrap();
-        let people: Vec<String> = ["111", "222", "333", "444", "555"]
-            .map(|h| {
-                let p = db.create_person(h, None, "", "", &[]).unwrap();
-                db.link_person_identity(&p.id, ChannelKind::Qq, h, h).unwrap();
-                db.append_message_with_handle(&target.id, None, "user", h, Some(h), "测试正文").unwrap();
-                p.id
-            })
-            .into();
+        let people: Vec<String> = ["111", "222", "333", "444", "555"].map(|h| {
+            let p = db.create_person(h, None, "", "", &[]).unwrap();
+            db.link_person_identity(&p.id, ChannelKind::Qq, h, h).unwrap();
+            db.append_message_with_handle(&target.id, None, "user", h, Some(h), "测试正文").unwrap();
+            p.id
+        }).into();
         let [outside, unknown, direct_ref, event_ref, orphan] = people.as_slice() else { unreachable!() };
         let lore = db.create_lore("所选群", ChannelKind::Qq, "测试梗", "测试", None, Some(&target.id)).unwrap();
         let episode = db.create_episode("测试话题", "所选群", ChannelKind::Qq, EpisodeStatus::Open, "测试", Some(&target.id)).unwrap();
@@ -946,10 +761,7 @@ mod tests {
         let db_path = tmp.file("bebot.db");
         {
             let db = Db::open(&db_path).unwrap();
-            let gemini = db.create_provider(
-                "Google Gemini", ProviderProtocol::Gemini, "https://generativelanguage.googleapis.com/v1beta",
-                "AIzaTestKey123456", &[model("gemini-2.5-flash"), model("imagen-3.0-generate-002")],
-            ).unwrap();
+            let gemini = db.create_provider("Google Gemini", ProviderProtocol::Gemini, "https://generativelanguage.googleapis.com/v1beta", "AIzaTestKey123456", &[model("gemini-2.5-flash"), model("imagen-3.0-generate-002")]).unwrap();
             assert_eq!((gemini.protocol, gemini.model_configs.len()), (ProviderProtocol::Gemini, 2));
 
             let tg2 = db.create_channel(ChannelKind::Telegram, "Telegram 备用号", false, "123456:ABC-DEF", None, Some("http://127.0.0.1:7890")).unwrap();
@@ -957,7 +769,6 @@ mod tests {
             let qq2 = db.create_channel(ChannelKind::Qq, "QQ 游戏群专号", false, "", Some("secret-token"), None).unwrap();
             assert_eq!((qq2.kind, qq2.secondary_value.as_deref()), (ChannelKind::Qq, Some("secret-token")));
             assert_eq!(db.list_channels_by_kind(ChannelKind::Telegram).unwrap().len(), 2);
-
             db.delete_channel("ch-telegram").unwrap();
             assert_eq!(db.list_channels_by_kind(ChannelKind::Telegram).unwrap().len(), 1);
 
@@ -966,8 +777,7 @@ mod tests {
                 reply_mode: ChatReplyMode::Smart, cooldown_seconds: 90, daily_proactive_limit: 15,
                 quiet_hours_start: Some("23:30".into()), quiet_hours_end: Some("07:30".into()),
                 trigger_keywords: Some("咖啡, 桌游".into()), context_history_limit: Some(40),
-                reply_length: Some(ChatReplyLengthPreference::Concise),
-                custom_instruction: Some("在这个群里更毒舌一点".into()),
+                reply_length: Some(ChatReplyLengthPreference::Concise), custom_instruction: Some("在这个群里更毒舌一点".into()),
                 allow_tools: Some(true), allow_image_gen: Some(false), allow_routine_tools: Some(false),
                 enable_memory_digest: Some(false), allow_cross_chat_memory: Some(false),
             }).unwrap();
@@ -994,8 +804,7 @@ mod tests {
         assert!(merged.identities.iter().any(|i| i.handle == "111") && merged.identities.iter().any(|i| i.handle == "@xiaoqiang"));
         assert!(db.get_person(&source.id).unwrap().is_none());
         let memories = db.list_person_memories(&target.id).unwrap();
-        assert_eq!(memories.len(), 2);
-        assert!(memories.iter().all(|m| m.person_id == target.id));
+        assert!(memories.len() == 2 && memories.iter().all(|m| m.person_id == target.id));
         assert!(db.merge_people(&target.id, &target.id).is_err() && db.get_person(&target.id).unwrap().is_some());
     }
 
@@ -1007,9 +816,7 @@ mod tests {
             let db = Db::open(&db_path).unwrap();
             let (target, source) = seed_merge_pair(&db);
             db.link_person_identity(&source.id, ChannelKind::Web, "xiaoqiang-web", "小强").unwrap();
-            for i in 1..=3 {
-                db.append_person_memory(&target.id, &format!("2026-12-0{i}"), &format!("目标事件{i}"), Some("群聊"), Some("conv-a")).unwrap();
-            }
+            for i in 1..=3 { db.append_person_memory(&target.id, &format!("2026-12-0{i}"), &format!("目标事件{i}"), Some("群聊"), Some("conv-a")).unwrap(); }
             for i in 1..=5 {
                 let text = if i == 1 { "目标事件1".into() } else { format!("来源事件{i}") };
                 db.append_person_memory(&source.id, &format!("2026-12-1{i}"), &text, Some("私聊"), Some("conv-b")).unwrap();
@@ -1021,7 +828,6 @@ mod tests {
             assert_eq!((merged.identities.len(), db.list_person_memories(&target.id).unwrap().len()), (3, 8));
             (target.id, source.id, all)
         };
-
         let db = Db::open(&db_path).unwrap();
         assert!(db.get_person(&source_id).unwrap().is_none());
         assert_eq!(db.get_person(&target_id).unwrap().unwrap().identities.len(), 3);
@@ -1029,10 +835,7 @@ mod tests {
         assert_eq!(memories.len(), 8);
         for exp in &expected_texts {
             let found = memories.iter().find(|m| m.id == exp.id).unwrap_or_else(|| panic!("missing {}", exp.id));
-            assert_eq!(
-                (&found.person_id, &found.event_date, &found.event_text, &found.source_label, &found.conversation_id, &found.created_at),
-                (&target_id, &exp.event_date, &exp.event_text, &exp.source_label, &exp.conversation_id, &exp.created_at)
-            );
+            assert_eq!((&found.person_id, &found.event_date, &found.event_text, &found.source_label, &found.conversation_id, &found.created_at), (&target_id, &exp.event_date, &exp.event_text, &exp.source_label, &exp.conversation_id, &exp.created_at));
         }
     }
 
@@ -1053,17 +856,13 @@ mod tests {
         assert_eq!((db.list_person_memories(&target.id).unwrap().len(), db.list_person_memories(&source.id).unwrap().len()), (3, 2));
         assert!(db.get_person(&source.id).unwrap().is_some());
 
-        db.with_conn(|c| {
-            c.execute_batch("CREATE TRIGGER fail_person_memory_move BEFORE UPDATE ON person_memories BEGIN SELECT RAISE(ABORT, 'simulated mid-merge failure'); END;")?;
-            Ok(())
-        }).unwrap();
+        exec_batch(&db, "CREATE TRIGGER fail_person_memory_move BEFORE UPDATE ON person_memories BEGIN SELECT RAISE(ABORT, 'simulated mid-merge failure'); END;");
         assert!(db.merge_people(&target.id, &source.id).is_err());
-
         let t_after = db.get_person(&target.id).unwrap().unwrap();
         assert_eq!((t_after.nickname.as_deref(), t_after.summary.as_str(), t_after.traits.as_slice(), t_after.identities.len()), (Some("强哥"), "喜欢摸鱼", &["摸鱼".to_string()][..], 1));
         assert_eq!((db.list_person_memories(&target.id).unwrap().len(), db.get_person(&source.id).unwrap().unwrap().identities.len(), db.list_person_memories(&source.id).unwrap().len()), (3, 1, 2));
 
-        db.with_conn(|c| { c.execute_batch("DROP TRIGGER fail_person_memory_move;")?; Ok(()) }).unwrap();
+        exec_batch(&db, "DROP TRIGGER fail_person_memory_move;");
         let merged = db.merge_people(&target.id, &source.id).unwrap();
         assert_eq!((merged.identities.len(), db.list_person_memories(&target.id).unwrap().len(), db.get_person(&source.id).unwrap().is_none()), (2, 5, true));
     }
@@ -1109,7 +908,6 @@ mod tests {
         assert_eq!(db.append_message(&ext.id, Some("tg-1"), "user", "小明", "在吗").unwrap().delivery_status, None);
         let bot_msg = db.append_message(&ext.id, Some("tg-2"), "assistant", "BeBot", "在的").unwrap();
         assert_eq!(bot_msg.delivery_status, Some(DeliveryStatus::Pending));
-
         let listed = db.list_messages(&ext.id, 10).unwrap();
         assert_eq!((listed[0].delivery_status, listed[1].delivery_status, listed[1].id.as_str()), (None, Some(DeliveryStatus::Pending), bot_msg.id.as_str()));
     }
@@ -1135,10 +933,7 @@ mod tests {
     fn failed_delivery_rolls_the_conversation_preview_back() {
         let db = Db::open_in_memory().unwrap();
         let conv = db.upsert_external_conversation(ChannelKind::Qq, "group:9", "测试群", true, "阿强").unwrap();
-        let conv_meta = || {
-            let c = db.get_conversation(&conv.id).unwrap().unwrap();
-            (c.last_message_preview, c.updated_at)
-        };
+        let conv_meta = || { let c = db.get_conversation(&conv.id).unwrap().unwrap(); (c.last_message_preview, c.updated_at) };
 
         let lonely = db.append_message(&conv.id, None, "assistant", "BeBot", "只有这一条").unwrap();
         let (prev, stamp) = conv_meta();
@@ -1157,7 +952,6 @@ mod tests {
             db.set_message_delivery_status(&reply.id, status, None, None).unwrap();
             assert_eq!(conv_meta().0, "送达状态测试");
         }
-
         let img_conv = db.upsert_external_conversation(ChannelKind::Telegram, "chat-8", "私聊", false, "小明").unwrap();
         db.append_message_with_attachments(&img_conv.id, None, "user", "小明", None, "", std::slice::from_ref(&image_attachment("cat.png")), None).unwrap();
         let img_reply = db.append_message(&img_conv.id, None, "assistant", "BeBot", "没送出去的回复").unwrap();
@@ -1191,10 +985,8 @@ mod tests {
         let history: Vec<_> = db.list_context_before(&conv.id, &current.id, 3).unwrap().into_iter().map(|m| m.id).collect();
         assert_eq!(history, vec![pending.id, unknown.id, partial.id]);
         assert_eq!(db.list_messages(&conv.id, 10).unwrap().len(), 8);
-
         let page = db.list_messages_before(&conv.id, &current.id, 2).unwrap();
-        assert_eq!(page.len(), 2);
-        assert!(page.iter().all(|m| m.delivery_status == Some(DeliveryStatus::Failed)));
+        assert!(page.len() == 2 && page.iter().all(|m| m.delivery_status == Some(DeliveryStatus::Failed)));
     }
 
     #[test]
@@ -1208,9 +1000,8 @@ mod tests {
         };
         let same = "2026-01-02T00:00:00Z";
         let (a, b, oldest, newest, foreign) = (
-            append(&conv.id, same), append(&conv.id, same),
-            append(&conv.id, "2026-01-01T00:00:00Z"), append(&conv.id, "2026-01-03T00:00:00Z"),
-            append(&other.id, same),
+            append(&conv.id, same), append(&conv.id, same), append(&conv.id, "2026-01-01T00:00:00Z"),
+            append(&conv.id, "2026-01-03T00:00:00Z"), append(&other.id, same),
         );
         let ids = |p: Vec<ChatMessageDto>| p.into_iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(db.list_messages(&conv.id, 2).unwrap()), vec![b.clone(), newest]);
@@ -1233,13 +1024,10 @@ mod tests {
                 db.set_message_delivery_status(&m.id, st, None, Some("原有结果")).unwrap();
             }
             let pending = db.append_message_with_refs(&ext.id, None, "assistant", "BeBot", "未确认的回复", &[], &[ToolCallDto {
-                id: "synthetic-tool".into(), tool_name: "counter".into(), summary: String::new(),
-                result_snippet: "执行结果".into(), duration_label: String::new(),
+                id: "synthetic-tool".into(), tool_name: "counter".into(), summary: String::new(), result_snippet: "执行结果".into(), duration_label: String::new(),
             }], None).unwrap();
-            let stamp = db.get_conversation(&ext.id).unwrap().unwrap().updated_at;
-            (ext.id, web.id, pending.id, stamp)
+            (ext.id.clone(), web.id, pending.id, db.get_conversation(&ext.id).unwrap().unwrap().updated_at)
         };
-
         let db = Db::open(&path).unwrap();
         assert_eq!((db.reconcile_pending_external_deliveries().unwrap(), db.reconcile_pending_external_deliveries().unwrap()), (1, 0));
         let msgs = db.list_messages(&external, 10).unwrap();
@@ -1283,18 +1071,14 @@ mod tests {
 
         let fa = db.find_message_by_external_id(ChannelKind::Telegram, Some("acct-a"), "chat-1", "9001").unwrap().unwrap();
         assert_eq!((fa.sender_name.as_str(), fa.is_assistant()), ("阿强", false));
-        let fb = db.find_message_by_external_id(ChannelKind::Telegram, Some("acct-b"), "chat-1", "9001").unwrap().unwrap();
-        assert_eq!(fb.sender_name, "小美");
+        assert_eq!(db.find_message_by_external_id(ChannelKind::Telegram, Some("acct-b"), "chat-1", "9001").unwrap().unwrap().sender_name, "小美");
 
         for (ch, acct, chat, mid) in [
-            (ChannelKind::Telegram, Some("acct-c"), "chat-1", "9001"),
-            (ChannelKind::Telegram, Some("acct-a"), "chat-2", "9001"),
-            (ChannelKind::Qq, Some("acct-a"), "chat-1", "9001"),
-            (ChannelKind::Telegram, Some("acct-a"), "chat-1", "  "),
+            (ChannelKind::Telegram, Some("acct-c"), "chat-1", "9001"), (ChannelKind::Telegram, Some("acct-a"), "chat-2", "9001"),
+            (ChannelKind::Qq, Some("acct-a"), "chat-1", "9001"), (ChannelKind::Telegram, Some("acct-a"), "chat-1", "  "),
         ] {
             assert!(db.find_message_by_external_id(ch, acct, chat, mid).unwrap().is_none());
         }
-
         db.append_message_with_handle(&ga.id, Some("9002"), "assistant", "BeBot", None, "必须来！").unwrap();
         let bot = db.find_message_by_external_id(ChannelKind::Telegram, Some("acct-a"), "chat-1", "9002").unwrap().unwrap();
         assert!(bot.is_assistant());
@@ -1303,7 +1087,6 @@ mod tests {
 
         db.append_message_with_attachments(&ga.id, Some("9003"), "user", "阿强", Some("10001"), "", std::slice::from_ref(&image_attachment("dog.png")), None).unwrap();
         assert_eq!(db.find_message_by_external_id(ChannelKind::Telegram, Some("acct-a"), "chat-1", "9003").unwrap().unwrap().quote_snapshot().snippet, "[图片]");
-
         db.append_message(&ga.id, Some("9004"), "user", "阿强", &"话".repeat(80)).unwrap();
         assert_eq!(db.find_message_by_external_id(ChannelKind::Telegram, Some("acct-a"), "chat-1", "9004").unwrap().unwrap().quote_snapshot().snippet, format!("{}…", "话".repeat(60)));
     }
@@ -1314,12 +1097,11 @@ mod tests {
         let path = tmp.file("old.db");
         seed_legacy_db(&path, 10, "2026-12-18T00:00:00+00:00", |conn| {
             conn.execute_batch(
-                "INSERT INTO conversations
-                 (id, channel, external_id, title, is_group, participants_json, last_message_preview, created_at, updated_at, last_digest_at, last_digest_msg_created_at)
+                "INSERT INTO conversations (id, channel, external_id, title, is_group, participants_json, last_message_preview, created_at, updated_at, last_digest_at, last_digest_msg_created_at) \
                  VALUES ('conv-old', 'web', NULL, '旧会话', 0, '[]', '', '2026-12-18T10:00:00+00:00', '2026-12-18T10:00:02+00:00', NULL, '2026-12-18T10:00:01+00:00');
-                 INSERT INTO messages (id, conversation_id, sender_role, sender_name, content, created_at) VALUES
-                 ('m1', 'conv-old', 'user', '你', '第一条', '2026-12-18T10:00:00+00:00'),
-                 ('m2', 'conv-old', 'user', '你', '第二条', '2026-12-18T10:00:01+00:00'),
+                 INSERT INTO messages (id, conversation_id, sender_role, sender_name, content, created_at) VALUES \
+                 ('m1', 'conv-old', 'user', '你', '第一条', '2026-12-18T10:00:00+00:00'), \
+                 ('m2', 'conv-old', 'user', '你', '第二条', '2026-12-18T10:00:01+00:00'), \
                  ('m3', 'conv-old', 'user', '你', '第三条', '2026-12-18T10:00:01+00:00');",
             ).unwrap();
         });
@@ -1328,7 +1110,6 @@ mod tests {
         assert_eq!(seqs(), vec![1, 2, 3]);
         let cursor = db.get_conversation_digest_cursor("conv-old").unwrap().unwrap();
         assert_eq!((cursor.last_msg_seq, db.count_pending_user_messages("conv-old", cursor.last_msg_seq).unwrap()), (3, 0));
-
         db.append_message("conv-old", None, "user", "你", "第四条").unwrap();
         assert_eq!((seqs(), db.count_pending_user_messages("conv-old", 3).unwrap()), (vec![1, 2, 3, 4], 1));
     }
@@ -1371,21 +1152,15 @@ mod tests {
     #[tokio::test]
     async fn concurrent_inbound_for_one_identity_creates_a_single_conversation() {
         let db = Db::open_in_memory().unwrap();
-        let tasks: Vec<_> = (0..8)
-            .map(|i| {
-                let db = db.clone();
-                tokio::spawn(async move {
-                    db.upsert_external_conversation_for_account(ChannelKind::Qq, Some("ch-qq"), "group:888", "并发群", true, &format!("用户{i}"))
-                })
-            })
-            .collect();
+        let tasks: Vec<_> = (0..8).map(|i| {
+            let db = db.clone();
+            tokio::spawn(async move { db.upsert_external_conversation_for_account(ChannelKind::Qq, Some("ch-qq"), "group:888", "并发群", true, &format!("用户{i}")) })
+        }).collect();
         let mut ids = Vec::new();
         for task in tasks { ids.push(task.await.unwrap().unwrap().id); }
         assert!(ids.windows(2).all(|p| p[0] == p[1]), "{ids:?}");
 
-        let rows: Vec<_> = db.list_conversations().unwrap().into_iter()
-            .filter(|c| c.channel == ChannelKind::Qq && c.external_id.as_deref() == Some("group:888"))
-            .collect();
+        let rows: Vec<_> = db.list_conversations().unwrap().into_iter().filter(|c| c.channel == ChannelKind::Qq && c.external_id.as_deref() == Some("group:888")).collect();
         assert_eq!((rows.len(), rows[0].channel_account_id.as_deref(), rows[0].participants.len()), (1, Some("ch-qq"), 9));
     }
 
@@ -1401,12 +1176,10 @@ mod tests {
 
         db.update_channel(&main.id, None, Some(false), None, None, false, None, None).unwrap();
         assert!(!db.get_channel(&main.id).unwrap().unwrap().enabled);
-
         let again = db.upsert_external_conversation_for_account(ChannelKind::Qq, Some(&backup.id), "group:42", "桌游群", true, "小红").unwrap();
         assert_eq!(again.id, backup_conv.id);
         db.append_message(&backup_conv.id, None, "user", "小红", "备用号新消息").unwrap();
         assert_eq!(db.list_messages(&backup_conv.id, 10).unwrap().len(), 2);
-
         let stopped = db.get_conversation(&main_conv.id).unwrap().unwrap();
         assert_eq!((stopped.channel_account_id.as_deref(), db.list_messages(&main_conv.id, 10).unwrap().len()), (Some(main.id.as_str()), 1));
     }
@@ -1418,8 +1191,7 @@ mod tests {
         let ts = "2026-12-18T10:00:00+00:00";
         seed_legacy_db(&path, 11, ts, |conn| {
             conn.execute_batch(&format!(
-                r#"
-                INSERT INTO channels (id, kind, name, enabled, status, account_label, summary, secret_or_endpoint, secondary_label, secondary_value, proxy_url, last_error, updated_at) VALUES
+                r#"INSERT INTO channels (id, kind, name, enabled, status, account_label, summary, secret_or_endpoint, secondary_label, secondary_value, proxy_url, last_error, updated_at) VALUES
                     ('ch-tg-a', 'telegram', 'TG A', 1, 'connected', 'a', '', '1:AAA', NULL, '', NULL, NULL, '{ts}'),
                     ('ch-tg-b', 'telegram', 'TG B', 1, 'connected', 'b', '', '2:BBB', NULL, '', NULL, NULL, '{ts}');
                 INSERT INTO conversations (id, channel, external_id, title, is_group, participants_json, last_message_preview, created_at, updated_at, channel_account_id, last_digest_at, last_digest_msg_created_at, last_digest_msg_seq) VALUES
@@ -1430,27 +1202,18 @@ mod tests {
                     ('m1', 'conv-legacy', 'e1', 'user', '阿强', '第一条', '[]', '[]', '{ts}', '10001', '[]', NULL, 1),
                     ('m2', 'conv-legacy', 'e2', 'assistant', 'BeBot', '回复', '[]', '[]', '{ts}', NULL, '[]', '{{"messageId":"m1","senderName":"阿强","snippet":"第一条"}}', 2),
                     ('m3', 'conv-owned', 'e3', 'user', '小红', '另一账号', '[]', '[]', '{ts}', '10002', '[]', NULL, 3);
-                INSERT INTO chat_policies (channel, external_id, is_group, reply_mode, cooldown_seconds, daily_proactive_limit, quiet_hours_start, quiet_hours_end, updated_at) VALUES
-                    ('telegram', '-100777', 1, 'smart', 30, 5, NULL, NULL, '{ts}');
-                INSERT INTO routines (id, name, conversation_id, schedule_kind, schedule_spec, prompt, enabled, created_at, updated_at) VALUES
-                    ('rt-1', '早安', 'conv-legacy', 'daily', '08:00', '说早安', 1, '{ts}', '{ts}');
-                INSERT INTO people (id, name, nickname, relationship, summary, traits_json, last_seen_at, created_at, updated_at) VALUES
-                    ('p1', '阿强', NULL, '常驻群友', '', '[]', '{ts}', '{ts}', '{ts}');
-                INSERT INTO episodes (id, title, scope_label, channel, status, summary, created_at, updated_at, conversation_id) VALUES
-                    ('ep-1', '话题', '旧群', 'telegram', 'open', '', '{ts}', '{ts}', 'conv-legacy');
-                INSERT INTO group_lore (id, group_name, channel, phrase, meaning, origin, created_at, updated_at, conversation_id) VALUES
-                    ('lore-1', '梗', 'telegram', '摸鱼', '上班摸鱼', NULL, '{ts}', '{ts}', 'conv-legacy');
-                INSERT INTO person_memories (id, person_id, event_date, event_text, source_label, conversation_id, created_at) VALUES
-                    ('pm-1', 'p1', '2026-12-18', '在旧群说话', '旧群', 'conv-legacy', '{ts}');
-                "#
+                INSERT INTO chat_policies (channel, external_id, is_group, reply_mode, cooldown_seconds, daily_proactive_limit, quiet_hours_start, quiet_hours_end, updated_at) VALUES ('telegram', '-100777', 1, 'smart', 30, 5, NULL, NULL, '{ts}');
+                INSERT INTO routines (id, name, conversation_id, schedule_kind, schedule_spec, prompt, enabled, created_at, updated_at) VALUES ('rt-1', '早安', 'conv-legacy', 'daily', '08:00', '说早安', 1, '{ts}', '{ts}');
+                INSERT INTO people (id, name, nickname, relationship, summary, traits_json, last_seen_at, created_at, updated_at) VALUES ('p1', '阿强', NULL, '常驻群友', '', '[]', '{ts}', '{ts}', '{ts}');
+                INSERT INTO episodes (id, title, scope_label, channel, status, summary, created_at, updated_at, conversation_id) VALUES ('ep-1', '话题', '旧群', 'telegram', 'open', '', '{ts}', '{ts}', 'conv-legacy');
+                INSERT INTO group_lore (id, group_name, channel, phrase, meaning, origin, created_at, updated_at, conversation_id) VALUES ('lore-1', '梗', 'telegram', '摸鱼', '上班摸鱼', NULL, '{ts}', '{ts}', 'conv-legacy');
+                INSERT INTO person_memories (id, person_id, event_date, event_text, source_label, conversation_id, created_at) VALUES ('pm-1', 'p1', '2026-12-18', '在旧群说话', '旧群', 'conv-legacy', '{ts}');"#
             )).unwrap();
         });
 
         let db = Db::open(&path).unwrap();
-        let count = |sql: &str| -> i64 { db.with_conn(|c| Ok(c.query_row(sql, [], |r| r.get(0))?)).unwrap() };
         for (sql, exp) in [
-            ("SELECT COUNT(*) FROM conversations", 3),
-            ("SELECT COUNT(*) FROM messages", 3),
+            ("SELECT COUNT(*) FROM conversations", 3), ("SELECT COUNT(*) FROM messages", 3),
             ("SELECT COUNT(*) FROM routines WHERE conversation_id = 'conv-legacy'", 1),
             ("SELECT COUNT(*) FROM episodes WHERE conversation_id = 'conv-legacy'", 1),
             ("SELECT COUNT(*) FROM group_lore WHERE conversation_id = 'conv-legacy'", 1),
@@ -1459,10 +1222,10 @@ mod tests {
             ("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'conversations' AND name LIKE 'sqlite_autoindex%'", 1),
             ("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_conversations_external_identity'", 1),
             ("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_conversations_updated'", 1),
+            ("SELECT COUNT(*) FROM pragma_foreign_key_check", 0),
         ] {
-            assert_eq!(count(sql), exp, "{sql}");
+            assert_eq!(q1::<i64>(&db, sql, []), exp, "{sql}");
         }
-
         let legacy = db.get_conversation("conv-legacy").unwrap().unwrap();
         assert_eq!((legacy.channel_account_id, legacy.title.as_str()), (None, "旧群"));
         let legacy_msgs = db.list_messages("conv-legacy", 10).unwrap();
@@ -1472,23 +1235,18 @@ mod tests {
         assert_eq!(db.get_conversation_digest_cursor("conv-legacy").unwrap().unwrap().last_msg_seq, 2);
         assert_eq!(db.get_conversation("conv-owned").unwrap().unwrap().channel_account_id.as_deref(), Some("ch-tg-a"));
         assert_eq!(db.get_conversation("conv-web").unwrap().unwrap().channel_account_id.as_deref(), Some("ch-web"));
-
-        assert_eq!(count("SELECT COUNT(*) FROM pragma_foreign_key_check"), 0);
-        assert_eq!(db.with_conn(|c| Ok(c.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))?)).unwrap(), "ok");
+        assert_eq!(q1::<String>(&db, "PRAGMA integrity_check", []), "ok");
 
         let upsert = |acct, ext| db.upsert_external_conversation_for_account(ChannelKind::Telegram, acct, ext, "旧群", true, "阿强").unwrap();
         assert_eq!(upsert(None, "-100777").id, "conv-legacy");
         let acct_a = upsert(Some("ch-tg-a"), "-100777");
         assert_ne!(acct_a.id, "conv-legacy");
         let acct_b = upsert(Some("ch-tg-b"), "-100777");
-        assert_ne!(acct_b.id, acct_a.id);
-        assert_eq!(acct_b.channel_account_id.as_deref(), Some("ch-tg-b"));
-        assert_eq!(upsert(Some("ch-tg-a"), "-100778").id, "conv-owned");
-        assert_eq!(db.list_conversations().unwrap().len(), 5);
+        assert!(acct_b.id != acct_a.id && acct_b.channel_account_id.as_deref() == Some("ch-tg-b"));
+        assert_eq!((upsert(Some("ch-tg-a"), "-100778").id.as_str(), db.list_conversations().unwrap().len()), ("conv-owned", 5));
 
         let dup = |acct: Option<&str>| db.with_conn(|c| Ok(c.execute(
-            "INSERT INTO conversations (id, channel, channel_account_id, external_id, title, is_group, participants_json, last_message_preview, created_at, updated_at)
-             VALUES (?1, 'telegram', ?2, '-100777', '重复', 1, '[]', '', ?3, ?3)",
+            "INSERT INTO conversations (id, channel, channel_account_id, external_id, title, is_group, participants_json, last_message_preview, created_at, updated_at) VALUES (?1, 'telegram', ?2, '-100777', '重复', 1, '[]', '', ?3, ?3)",
             params![format!("conv-dup-{}", Uuid::new_v4().simple()), acct, ts],
         )?));
         assert!(dup(Some("ch-tg-b")).is_err() && dup(None).is_err() && dup(Some("ch-tg-c")).is_ok());
@@ -1499,9 +1257,7 @@ mod tests {
     fn model_ids_stay_unique_within_a_provider() {
         let db = Db::open_in_memory().unwrap();
         let err = add_openai(&db, "Dup", &[model("gpt-4.1-mini"), model(" gpt-4.1-mini ")]).unwrap_err();
-        assert!(err.to_string().contains("模型 ID 重复：gpt-4.1-mini"), "{err}");
-        assert!(db.list_providers().unwrap().is_empty());
-
+        assert!(err.to_string().contains("模型 ID 重复：gpt-4.1-mini") && db.list_providers().unwrap().is_empty(), "{err}");
         let created = add_openai(&db, "Main", &[model("gpt-4.1-mini")]).unwrap();
         let err = edit_openai(&db, &created.id, "Main", &[model("gpt-4.1-mini"), model("gpt-4.1-mini")]).unwrap_err();
         assert!(err.to_string().contains("模型 ID 重复：gpt-4.1-mini"), "{err}");
@@ -1536,12 +1292,7 @@ mod tests {
             assert_eq!(chat_role(&db).model.as_deref(), Some("old-model"));
             let mut renamed = original;
             renamed.id = "new-model".into();
-            if incompatible {
-                renamed.category = ModelCategory::Image;
-                renamed.output_modalities = vec![OutputModality::Image];
-            } else {
-                renamed.enabled = false;
-            }
+            if incompatible { renamed.category = ModelCategory::Image; renamed.output_modalities = vec![OutputModality::Image]; } else { renamed.enabled = false; }
             edit_openai(&db, &provider.id, "Main", &[renamed]).unwrap();
             let role = chat_role(&db);
             assert_eq!((role.provider_id, role.model), (None, None));
@@ -1566,11 +1317,9 @@ mod tests {
         let enabled = model("gpt-4.1-mini");
         let provider = add_openai(&db, "Main", std::slice::from_ref(&enabled)).unwrap();
         assert_eq!(db.resolve_role_target(ModelRole::Chat).unwrap().unwrap().1, "gpt-4.1-mini");
-
         edit_openai(&db, &provider.id, "Main", &[disabled_model("gpt-4.1-mini")]).unwrap();
         assert_eq!(chat_role(&db).model.as_deref(), Some("gpt-4.1-mini"));
         assert!(db.resolve_role_target(ModelRole::Chat).unwrap_err().to_string().contains("已被禁用"));
-
         edit_openai(&db, &provider.id, "Main", &[enabled]).unwrap();
         assert_eq!(db.resolve_role_target(ModelRole::Chat).unwrap().unwrap().1, "gpt-4.1-mini");
     }
@@ -1592,7 +1341,6 @@ mod tests {
         let image_cfg = model("imagen-3.0-generate-002");
         let provider = add_openai(&db, "Main", &[model("gpt-4.1-mini"), image_cfg.clone(), disabled_model("gpt-4.1-nano")]).unwrap();
         let pid = provider.id.as_str();
-
         for (role, p, m, expected_err) in [
             (ModelRole::Chat, Some("prov-missing"), Some("gpt-4.1-mini"), "未找到该模型提供商"),
             (ModelRole::Chat, Some(pid), Some("gpt-404"), "不存在模型：gpt-404"),
@@ -1606,13 +1354,11 @@ mod tests {
             assert!(err.to_string().contains(expected_err), "expected {expected_err}, got {err}");
         }
         assert_eq!(chat_role(&db).model.as_deref(), Some("gpt-4.1-mini"));
-
         db.update_model_role(ModelRole::Memory, Some(pid), Some("gpt-4.1-mini")).unwrap();
         db.update_model_role(ModelRole::Image, Some(pid), Some(&image_cfg.id)).unwrap();
         assert_eq!(db.resolve_role_target(ModelRole::Chat).unwrap().unwrap().1, "gpt-4.1-mini");
         assert_eq!(db.resolve_role_target(ModelRole::Memory).unwrap().unwrap().1, "gpt-4.1-mini");
         assert_eq!(db.resolve_role_target(ModelRole::Image).unwrap().unwrap().1, image_cfg.id);
-
         db.update_model_role(ModelRole::Image, None, None).unwrap();
         assert_eq!(role_of(&db, ModelRole::Image).provider_id, None);
         assert!(db.resolve_role_target(ModelRole::Image).unwrap().is_none());
@@ -1623,14 +1369,12 @@ mod tests {
         let db = Db::open_in_memory().unwrap();
         let chat_cfg = model("gpt-4.1-mini");
         let provider = add_openai(&db, "Main", &[chat_cfg.clone(), model("gpt-4.1-nano")]).unwrap();
-
         let memory = role_of(&db, ModelRole::Memory);
         assert_eq!((memory.provider_id, memory.model), (None, None));
         assert!(db.resolve_role_target(ModelRole::Memory).unwrap().is_none());
 
         db.update_model_role(ModelRole::Memory, Some(&provider.id), Some("gpt-4.1-nano")).unwrap();
         assert_eq!(db.resolve_role_target(ModelRole::Memory).unwrap().unwrap().1, "gpt-4.1-nano");
-
         edit_openai(&db, &provider.id, "Main", &[chat_cfg, disabled_model("gpt-4.1-nano")]).unwrap();
         assert!(db.resolve_role_target(ModelRole::Memory).unwrap_err().to_string().contains("已被禁用"));
         assert_eq!(db.resolve_role_target(ModelRole::Chat).unwrap().unwrap().1, "gpt-4.1-mini");
@@ -1642,14 +1386,9 @@ mod tests {
         let provider = add_openai(&db, "Main", &[model("gpt-4.1-mini")]).unwrap();
         db.update_model_role(ModelRole::Memory, Some(&provider.id), Some("gpt-4.1-mini")).unwrap();
         assert!(db.resolve_role_target(ModelRole::Chat).unwrap().is_some() && db.resolve_role_target(ModelRole::Memory).unwrap().is_some());
-
         db.delete_provider(&provider.id).unwrap();
-        for role in db.list_model_roles().unwrap() {
-            assert_eq!((role.provider_id, role.model), (None, None), "{}", role.role.as_str());
-        }
-        for r in [ModelRole::Chat, ModelRole::Memory, ModelRole::Image] {
-            assert!(db.resolve_role_target(r).unwrap().is_none());
-        }
+        for role in db.list_model_roles().unwrap() { assert_eq!((role.provider_id, role.model), (None, None), "{}", role.role.as_str()); }
+        for r in [ModelRole::Chat, ModelRole::Memory, ModelRole::Image] { assert!(db.resolve_role_target(r).unwrap().is_none()); }
     }
 
     // ── P2-07: single-row reads ─────────────────────────────────────────────
@@ -1663,16 +1402,12 @@ mod tests {
 
         let ll = db.list_lore().unwrap().into_iter().find(|l| l.id == lore.id).unwrap();
         let fl = db.get_lore(&lore.id).unwrap().unwrap();
-        assert_eq!(
-            (fl.id, fl.group_name, fl.channel, fl.conversation_id, fl.source_missing, fl.phrase, fl.meaning, fl.origin, fl.updated_at),
-            (ll.id, ll.group_name, ll.channel, ll.conversation_id, ll.source_missing, ll.phrase, ll.meaning, ll.origin, ll.updated_at)
-        );
+        assert_eq!((fl.id, fl.group_name, fl.channel, fl.conversation_id, fl.source_missing, fl.phrase, fl.meaning, fl.origin, fl.updated_at),
+            (ll.id, ll.group_name, ll.channel, ll.conversation_id, ll.source_missing, ll.phrase, ll.meaning, ll.origin, ll.updated_at));
         let le = db.list_episodes().unwrap().into_iter().find(|e| e.id == ep.id).unwrap();
         let fe = db.get_episode(&ep.id).unwrap().unwrap();
-        assert_eq!(
-            (fe.id, fe.title, fe.status, fe.conversation_id, fe.source_missing, fe.summary),
-            (le.id, le.title, le.status, le.conversation_id, le.source_missing, le.summary)
-        );
+        assert_eq!((fe.id, fe.title, fe.status, fe.conversation_id, fe.source_missing, fe.summary),
+            (le.id, le.title, le.status, le.conversation_id, le.source_missing, le.summary));
         assert!(db.get_lore("missing").unwrap().is_none() && db.get_episode("missing").unwrap().is_none());
 
         db.delete_conversations(std::slice::from_ref(&conv.id), false).unwrap();
@@ -1689,10 +1424,8 @@ mod tests {
 
         let l = db.list_people().unwrap().into_iter().find(|p| p.id == person.id).unwrap();
         let f = db.get_person(&person.id).unwrap().unwrap();
-        assert_eq!(
-            (f.id, f.name, f.nickname, f.relationship, f.summary, f.traits, f.last_seen_at),
-            (l.id, l.name, l.nickname, l.relationship, l.summary, l.traits, l.last_seen_at)
-        );
+        assert_eq!((f.id, f.name, f.nickname, f.relationship, f.summary, f.traits, f.last_seen_at),
+            (l.id, l.name, l.nickname, l.relationship, l.summary, l.traits, l.last_seen_at));
         assert_eq!(f.identities.len(), l.identities.len());
         for (a, b) in f.identities.iter().zip(l.identities.iter()) {
             assert_eq!((&a.id, a.channel, &a.handle, &a.display_name), (&b.id, b.channel, &b.handle, &b.display_name));
@@ -1728,7 +1461,6 @@ mod tests {
         assert_eq!((updated_ep.id.as_str(), updated_ep.status, db.list_episodes().unwrap().len()), (ep_b.id.as_str(), EpisodeStatus::Resolved, 2));
         let untouched = db.get_episode(&ep_a.id).unwrap().unwrap();
         assert_eq!((untouched.summary.as_str(), untouched.status), ("A 摘要", EpisodeStatus::Open));
-
         let created_ep = db.upsert_episode_from_digest("另一个话题", "范围", ChannelKind::Telegram, EpisodeStatus::Open, "新摘要", &conv_b.id).unwrap();
         assert!(created_ep.id != ep_a.id && created_ep.id != ep_b.id && db.list_episodes().unwrap().len() == 3);
     }
@@ -1739,11 +1471,8 @@ mod tests {
         let person = db.create_person("记忆人物", None, "常驻群友", "", &[]).unwrap();
         let created = db.append_person_memory(&person.id, "2026-03-04", "  记住这件事  ", Some(" 手动 "), None).unwrap();
         assert_eq!((created.person_id.as_str(), created.event_date.as_str(), created.event_text.as_str(), created.source_label.as_deref(), &created.conversation_id), (person.id.as_str(), "2026-03-04", "记住这件事", Some("手动"), &None));
-
         let stored = db.list_person_memories(&person.id).unwrap();
-        assert_eq!(stored.len(), 1);
-        assert_eq!((&stored[0].id, &stored[0].event_text, &stored[0].source_label, &stored[0].created_at), (&created.id, &created.event_text, &created.source_label, &created.created_at));
-
+        assert_eq!((stored.len(), &stored[0].id, &stored[0].event_text, &stored[0].source_label, &stored[0].created_at), (1, &created.id, &created.event_text, &created.source_label, &created.created_at));
         let bare = db.append_person_memory(&person.id, "", "第二个事件", Some("   "), Some("")).unwrap();
         assert_eq!((bare.source_label, bare.conversation_id, db.list_person_memories(&person.id).unwrap().len()), (None, None, 2));
         assert!(matches!(db.append_person_memory("missing-person", "2026-03-04", "事件", None, None).unwrap_err(), AppError::NotFound(_)));
@@ -1782,9 +1511,7 @@ mod tests {
         let by_nick = db.create_person("第二个", Some("阿二"), "常驻群友", "", &[]).unwrap();
 
         let hit = db.upsert_person_from_digest("另一个名字", None, None, None, &["新标签".into()], Some((ChannelKind::Telegram, "tg-digest", "第一个"))).unwrap();
-        assert_eq!(hit.id, by_id.id);
-        assert!(hit.traits.contains(&"新标签".to_string()));
-
+        assert!(hit.id == by_id.id && hit.traits.contains(&"新标签".to_string()));
         for title in ["第一个", "阿二", "一"] {
             assert!(matches!(db.upsert_person_from_digest(title, None, None, Some("不能覆盖"), &[], None).unwrap_err(), AppError::BadRequest(_)));
         }
@@ -1804,16 +1531,12 @@ mod tests {
         let conv = db.upsert_external_conversation(ChannelKind::Telegram, "chat-rollback", "群聊", true, "小美").unwrap();
         let before = db.get_conversation(&conv.id).unwrap().unwrap().last_message_preview;
 
-        db.with_conn(|c| {
-            c.execute_batch("CREATE TEMP TRIGGER block_preview BEFORE UPDATE OF last_message_preview ON conversations BEGIN SELECT RAISE(ABORT, 'preview update blocked'); END;")?;
-            Ok(())
-        }).unwrap();
+        exec_batch(&db, "CREATE TEMP TRIGGER block_preview BEFORE UPDATE OF last_message_preview ON conversations BEGIN SELECT RAISE(ABORT, 'preview update blocked'); END;");
         let err = db.append_message_with_handle(&conv.id, None, "assistant", "BeBot", Some("999"), "这条消息必须回滚").unwrap_err();
-        assert!(err.to_string().contains("preview update blocked"), "{err}");
-        assert!(db.list_messages(&conv.id, 10).unwrap().is_empty());
+        assert!(err.to_string().contains("preview update blocked") && db.list_messages(&conv.id, 10).unwrap().is_empty(), "{err}");
         assert_eq!(db.get_conversation(&conv.id).unwrap().unwrap().last_message_preview, before);
 
-        db.with_conn(|c| { c.execute_batch("DROP TRIGGER block_preview")?; Ok(()) }).unwrap();
+        exec_batch(&db, "DROP TRIGGER block_preview");
         let msg = db.append_message_with_handle(&conv.id, None, "assistant", "BeBot", Some("999"), "这条消息应当落库").unwrap();
         assert_eq!(msg.delivery_status, Some(DeliveryStatus::Pending));
         let listed = db.list_messages(&conv.id, 10).unwrap();
@@ -1834,18 +1557,15 @@ mod tests {
         ] {
             db.with_conn(|c| {
                 c.execute(
-                    "INSERT INTO messages
-                     (id, conversation_id, external_id, sender_role, sender_name, sender_handle, content,
-                      memory_refs_json, tool_calls_json, attachments_json, reply_to_json, created_at, seq)
-                     VALUES (?1, ?2, NULL, 'user', ?3, ?4, 'x', '[]', '[]', '[]', NULL, ?5,
-                             (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages))",
+                    "INSERT INTO messages (id, conversation_id, external_id, sender_role, sender_name, sender_handle, content, \
+                     memory_refs_json, tool_calls_json, attachments_json, reply_to_json, created_at, seq) \
+                     VALUES (?1, ?2, NULL, 'user', ?3, ?4, 'x', '[]', '[]', '[]', NULL, ?5, (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages))",
                     params![format!("m-{}", Uuid::new_v4().simple()), conv.id, name, handle, created],
                 )?;
                 Ok(())
             }).unwrap();
         }
         db.append_message_with_handle(&other.id, None, "user", "别人", Some("20001"), "x").unwrap();
-
         assert_eq!(db.list_conversation_sender_handles(&conv.id).unwrap(), vec![("阿强".to_string(), "10001-latest".to_string()), ("小美".to_string(), "10002-tab".to_string())]);
         assert_eq!(db.list_conversation_sender_handles(&other.id).unwrap(), vec![("别人".to_string(), "20001".to_string())]);
         let web = db.create_web_conversation(Some("空会话")).unwrap();
@@ -1874,10 +1594,7 @@ mod tests {
             h.get_episode("missing").unwrap();
             h.list_conversation_sender_handles("conv-lock").unwrap();
         });
-        tokio::time::timeout(std::time::Duration::from_secs(15), work)
-            .await
-            .expect("database lock must never be re-entered")
-            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(15), work).await.expect("database lock must never be re-entered").unwrap();
     }
 
     // ── P2-07 benchmark harness ─────────────────────────────────────────────
@@ -1921,34 +1638,18 @@ mod tests {
             results.push((name.into(), m.0.min(1e9), m.1.min(1e9), m.2.min(1e9), m.3, m.4));
         };
 
-        bench_simple("api_update_lore_source_lookup", |db, d| {
-            assert_eq!(db.get_lore(&d.target_lore_id).unwrap().and_then(|i| i.conversation_id).as_deref(), Some(d.target_lore_conversation_id.as_str()));
-        });
-        bench_simple("api_update_episode_source_lookup", |db, d| {
-            assert_eq!(db.get_episode(&d.target_episode_id).unwrap().and_then(|i| i.conversation_id).as_deref(), Some(d.target_lore_conversation_id.as_str()));
-        });
-        bench_simple("append_person_memory", |db, d| {
-            assert_eq!(db.append_person_memory(&d.person_id, "2026-02-01", "合成的追加记忆", Some("bench"), Some(&d.big_conversation_id)).unwrap().event_text, "合成的追加记忆");
-        });
-        bench_simple("upsert_lore_from_digest", |db, d| {
-            assert_eq!(db.upsert_lore_from_digest(&d.target_lore_group, ChannelKind::Telegram, &d.target_lore_phrase, "更新后的含义", None, &d.target_lore_conversation_id).unwrap().id, d.target_lore_id);
-        });
-        bench_simple("upsert_episode_from_digest", |db, d| {
-            assert_eq!(db.upsert_episode_from_digest(&d.target_episode_title, "基准范围", ChannelKind::Telegram, EpisodeStatus::Open, "更新后的摘要", &d.target_lore_conversation_id).unwrap().id, d.target_episode_id);
-        });
+        bench_simple("api_update_lore_source_lookup", |db, d| { assert_eq!(db.get_lore(&d.target_lore_id).unwrap().and_then(|i| i.conversation_id).as_deref(), Some(d.target_lore_conversation_id.as_str())); });
+        bench_simple("api_update_episode_source_lookup", |db, d| { assert_eq!(db.get_episode(&d.target_episode_id).unwrap().and_then(|i| i.conversation_id).as_deref(), Some(d.target_lore_conversation_id.as_str())); });
+        bench_simple("append_person_memory", |db, d| { assert_eq!(db.append_person_memory(&d.person_id, "2026-02-01", "合成的追加记忆", Some("bench"), Some(&d.big_conversation_id)).unwrap().event_text, "合成的追加记忆"); });
+        bench_simple("upsert_lore_from_digest", |db, d| { assert_eq!(db.upsert_lore_from_digest(&d.target_lore_group, ChannelKind::Telegram, &d.target_lore_phrase, "更新后的含义", None, &d.target_lore_conversation_id).unwrap().id, d.target_lore_id); });
+        bench_simple("upsert_episode_from_digest", |db, d| { assert_eq!(db.upsert_episode_from_digest(&d.target_episode_title, "基准范围", ChannelKind::Telegram, EpisodeStatus::Open, "更新后的摘要", &d.target_lore_conversation_id).unwrap().id, d.target_episode_id); });
         bench_simple("list_conversation_sender_handles", |db, d| {
             let handles = db.list_conversation_sender_handles(&d.big_conversation_id).unwrap();
             assert_eq!((handles.len(), handles[0].0.as_str(), handles[0].1.as_str()), (bench_data::BIG_SENDERS, "说话人0", "h-0-new"));
         });
-        bench_simple("get_person", |db, d| {
-            assert_eq!(db.get_person(&d.person_id).unwrap().unwrap().identities.len(), bench_data::IDENTITIES_PER_PERSON);
-        });
-        bench_simple("find_person_by_identity", |db, d| {
-            assert_eq!(db.find_person_by_identity(ChannelKind::Telegram, &d.identity_handle).unwrap().unwrap().id, d.person_id);
-        });
-        bench_simple("upsert_person_from_digest", |db, d| {
-            assert!(matches!(db.upsert_person_from_digest(&d.person_name, None, None, None, &[], None).unwrap_err(), AppError::BadRequest(_)));
-        });
+        bench_simple("get_person", |db, d| { assert_eq!(db.get_person(&d.person_id).unwrap().unwrap().identities.len(), bench_data::IDENTITIES_PER_PERSON); });
+        bench_simple("find_person_by_identity", |db, d| { assert_eq!(db.find_person_by_identity(ChannelKind::Telegram, &d.identity_handle).unwrap().unwrap().id, d.person_id); });
+        bench_simple("upsert_person_from_digest", |db, d| { assert!(matches!(db.upsert_person_from_digest(&d.person_name, None, None, None, &[], None).unwrap_err(), AppError::BadRequest(_))); });
         drop(bench_simple);
         {
             let db = Db::open_in_memory().unwrap();
@@ -1963,10 +1664,7 @@ mod tests {
                     let person = db.link_person_identity(&d.person_id, ChannelKind::Telegram, &handle, "基准").unwrap();
                     *next_identity.borrow_mut() = person.identities.into_iter().find(|i| i.handle == handle).expect("linked identity").id;
                 },
-                || {
-                    let person = db.unlink_person_identity(&d.person_id, &next_identity.borrow()).unwrap();
-                    assert!(person.identities.len() >= bench_data::IDENTITIES_PER_PERSON);
-                },
+                || { assert!(db.unlink_person_identity(&d.person_id, &next_identity.borrow()).unwrap().identities.len() >= bench_data::IDENTITIES_PER_PERSON); },
             );
             results.push(("unlink_person_identity".into(), m.0.min(1e9), m.1.min(1e9), m.2.min(1e9), m.3, m.4));
         }
@@ -1974,18 +1672,13 @@ mod tests {
         println!("\n=== P2-07 single-row operations (in-memory dataset) ===");
         println!(
             "dataset: people={} identities={} person_memories={} lore={} episodes={} messages={}",
-            bench_data::PEOPLE,
-            bench_data::PEOPLE * bench_data::IDENTITIES_PER_PERSON,
-            bench_data::PEOPLE * bench_data::MEMORIES_PER_PERSON,
-            bench_data::LORE_ROWS,
-            bench_data::EPISODE_ROWS,
+            bench_data::PEOPLE, bench_data::PEOPLE * bench_data::IDENTITIES_PER_PERSON, bench_data::PEOPLE * bench_data::MEMORIES_PER_PERSON,
+            bench_data::LORE_ROWS, bench_data::EPISODE_ROWS,
             bench_data::BIG_MESSAGES + bench_data::OTHER_MESSAGES * (bench_data::GROUP_CONVERSATIONS - 1) + bench_data::WEB_MESSAGES
         );
         println!("iters={ITERS} (warmup run before each measurement, single test thread)");
         println!("{:<36} {:>9} {:>9} {:>9} {:>9} {:>9}", "op", "dbfetch", "rows/op", "mean_us", "p50_us", "max_us");
-        for (name, mean, p50, max, calls, rows) in &results {
-            println!("{name:<36} {calls:>9.2} {rows:>9.1} {mean:>9.1} {p50:>9.1} {max:>9.1}");
-        }
+        for (name, mean, p50, max, calls, rows) in &results { println!("{name:<36} {calls:>9.2} {rows:>9.1} {mean:>9.1} {p50:>9.1} {max:>9.1}"); }
 
         println!("\n=== EXPLAIN QUERY PLAN (SQL the measured paths run) ===");
         let db = Db::open_in_memory().unwrap();

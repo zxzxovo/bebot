@@ -21,10 +21,7 @@ struct QqCase {
 }
 
 #[derive(Default)]
-struct Count {
-    matches: usize,
-    total: usize,
-}
+struct Count { matches: usize, total: usize }
 
 impl Count {
     fn record(&mut self, hit: bool) {
@@ -36,8 +33,7 @@ impl Count {
         if self.total == 0 {
             println!("{metric}: 0/0 (N/A)");
         } else {
-            let rate = 100.0 * self.matches as f64 / self.total as f64;
-            println!("{metric}: {}/{} ({rate:.1}%)", self.matches, self.total);
+            println!("{metric}: {}/{} ({:.1}%)", self.matches, self.total, 100.0 * self.matches as f64 / self.total as f64);
         }
     }
 }
@@ -48,69 +44,36 @@ struct QqMetrics {
     muted_compliance: Count,
     proactive_false_positive: Count,
     proactive_recall: Count,
-    candidates: usize,
-    yes: usize,
-    no: usize,
-    errors: usize,
-    timeouts: usize,
-    rule_mode: usize,
-    fail_open: usize,
+    candidates: usize, yes: usize, no: usize, errors: usize, timeouts: usize, rule_mode: usize, fail_open: usize,
     max_gate_time: Duration,
 }
 
 async fn replay_qq(llm: Option<&dyn LlmGateway>) -> QqMetrics {
-    let label = if llm.is_some() {
-        "real-model smoke"
-    } else {
-        "offline rules only (not model quality)"
-    };
-    let raw = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/eval/chat_policy_qq_smoke.json"
-    ))
-    .expect("eval/chat_policy_qq_smoke.json must exist");
-    let cases: Vec<QqCase> =
-        serde_json::from_str(&raw).expect("invalid eval/chat_policy_qq_smoke.json");
+    let label = if llm.is_some() { "real-model smoke" } else { "offline rules only (not model quality)" };
+    let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/eval/chat_policy_qq_smoke.json"))
+        .expect("eval/chat_policy_qq_smoke.json must exist");
+    let cases: Vec<QqCase> = serde_json::from_str(&raw).expect("invalid eval/chat_policy_qq_smoke.json");
     assert!(!cases.is_empty(), "QQ smoke set is empty");
     for case in &cases {
-        assert!(
-            matches!(case.mode, ChatReplyMode::Smart | ChatReplyMode::Muted),
-            "unsupported mode in case {}",
-            case.id
-        );
+        assert!(matches!(case.mode, ChatReplyMode::Smart | ChatReplyMode::Muted), "unsupported mode in case {}", case.id);
     }
 
-    let soul = sample_soul(None, None);
-    let mut metrics = QqMetrics::default();
-    println!(
-        "QQ chat policy: {label}, {} cases, gate budget {} ms",
-        cases.len(),
-        SMART_GATE_TIMEOUT.as_millis()
-    );
+    let (soul, mut metrics) = (sample_soul(None, None), QqMetrics::default());
+    println!("QQ chat policy: {label}, {} cases, gate budget {} ms", cases.len(), SMART_GATE_TIMEOUT.as_millis());
     for case in cases {
         let mut policy = sample_policy(case.mode, 120, i32::MAX, None, None);
         policy.channel = ChannelKind::Qq;
         let mut decision = evaluate_chat_reply(&ChatReplyInput {
-            is_group: true,
-            mentioned_or_replied: case.mentioned_or_replied,
-            content: &case.content,
-            bot_name: &soul.bot_name,
-            policy: Some(&policy),
-            soul: &soul,
-            group_lore_phrases: &[],
-            seconds_since_last_reply: None,
-            arrival_after_delivery: None,
-            assistant_replies_today: 0,
+            is_group: true, mentioned_or_replied: case.mentioned_or_replied, content: &case.content,
+            bot_name: &soul.bot_name, policy: Some(&policy), soul: &soul, group_lore_phrases: &[],
+            seconds_since_last_reply: None, arrival_after_delivery: None, assistant_replies_today: 0,
             current_local_time: NaiveTime::from_hms_opt(12, 0, 0).unwrap(),
         });
         if let ChatReplyDecision::SmartCandidate(reason) = decision {
             metrics.candidates += 1;
             let outcome = if let Some(llm) = llm {
                 let start = Instant::now();
-                let outcome = run_smart_gate(llm, &soul.bot_name, &case.content, async {
-                    Ok(case.history)
-                })
-                .await;
+                let outcome = run_smart_gate(llm, &soul.bot_name, &case.content, async { Ok(case.history) }).await;
                 metrics.max_gate_time = metrics.max_gate_time.max(start.elapsed());
                 outcome
             } else {
@@ -138,35 +101,19 @@ async fn replay_qq(llm: Option<&dyn LlmGateway>) -> QqMetrics {
             (_, false, false) => metrics.proactive_false_positive.record(reply),
         }
         if reply != case.expect_reply {
-            println!(
-                "mismatch {}: expected_reply={} decision={decision:?}",
-                case.id, case.expect_reply
-            );
+            println!("mismatch {}: expected_reply={} decision={decision:?}", case.id, case.expect_reply);
         }
     }
-    metrics
-        .direct_response
-        .print("explicit mention/reply response (non-muted)");
+    metrics.direct_response.print("explicit mention/reply response (non-muted)");
     metrics.muted_compliance.print("muted compliance");
-    metrics
-        .proactive_false_positive
-        .print("proactive false positives");
+    metrics.proactive_false_positive.print("proactive false positives");
     metrics.proactive_recall.print("proactive recall");
     println!(
         "Smart candidates: {}; model decisions: yes={} no={}; gate errors={} timeouts={}; rules-only={}; proactive replies after gate failure={}",
-        metrics.candidates,
-        metrics.yes,
-        metrics.no,
-        metrics.errors,
-        metrics.timeouts,
-        metrics.rule_mode,
-        metrics.fail_open,
+        metrics.candidates, metrics.yes, metrics.no, metrics.errors, metrics.timeouts, metrics.rule_mode, metrics.fail_open,
     );
     if llm.is_some() && metrics.candidates > 0 {
-        println!(
-            "max observed gate wall time: {:.1} ms",
-            metrics.max_gate_time.as_secs_f64() * 1000.0
-        );
+        println!("max observed gate wall time: {:.1} ms", metrics.max_gate_time.as_secs_f64() * 1000.0);
     }
     metrics
 }
@@ -174,95 +121,44 @@ async fn replay_qq(llm: Option<&dyn LlmGateway>) -> QqMetrics {
 #[tokio::test]
 async fn chat_policy_qq_smoke_offline() {
     let metrics = replay_qq(None).await;
-    assert_eq!(
-        metrics.direct_response.matches,
-        metrics.direct_response.total
-    );
-    assert_eq!(
-        metrics.muted_compliance.matches,
-        metrics.muted_compliance.total
-    );
+    assert_eq!(metrics.direct_response.matches, metrics.direct_response.total);
+    assert_eq!(metrics.muted_compliance.matches, metrics.muted_compliance.total);
 }
 
 #[tokio::test]
 #[ignore = "requires explicit BEBOT_POLICY_EVAL_BASE_URL and BEBOT_POLICY_EVAL_MODEL"]
 async fn chat_policy_qq_smoke_real_model() {
     let base_url = required_env("BEBOT_POLICY_EVAL_BASE_URL");
-    let url = reqwest::Url::parse(&base_url).ok().filter(|url| {
-        matches!(url.scheme(), "http" | "https")
-            && url.host().is_some()
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
+    let url = reqwest::Url::parse(&base_url).ok().filter(|u| {
+        matches!(u.scheme(), "http" | "https") && u.host().is_some()
+            && u.username().is_empty() && u.password().is_none() && u.query().is_none() && u.fragment().is_none()
     });
-    assert!(
-        url.is_some(),
-        "BEBOT_POLICY_EVAL_BASE_URL must be an HTTP(S) API base without credentials, query or fragment"
-    );
+    assert!(url.is_some(), "BEBOT_POLICY_EVAL_BASE_URL must be an HTTP(S) API base without credentials, query or fragment");
     let model = required_env("BEBOT_POLICY_EVAL_MODEL");
     let key = std::env::var("BEBOT_POLICY_EVAL_API_KEY").unwrap_or_default();
     let db = Db::open_in_memory().unwrap();
     db.update_model_role(ModelRole::Chat, None, None).unwrap();
-    let provider = db
-        .create_provider(
-            "policy-eval",
-            ProviderProtocol::OpenaiCompletions,
-            &base_url,
-            &key,
-            &[lightweight_model(&model)],
-        )
+    let provider = db.create_provider("policy-eval", ProviderProtocol::OpenaiCompletions, &base_url, &key, &[lightweight_model(&model)])
         .expect("could not create isolated eval provider");
-    db.update_model_role(ModelRole::Memory, Some(&provider.id), Some(&model))
-        .unwrap();
+    db.update_model_role(ModelRole::Memory, Some(&provider.id), Some(&model)).unwrap();
     let metrics = replay_qq(Some(&HttpLlmGateway::new(db))).await;
 
+    assert!(metrics.yes + metrics.no > 0, "no valid real-model gate decisions; quality was not measured");
+    assert_eq!(metrics.rule_mode, 0, "real-model eval must not use rule fallback");
+    assert_eq!(metrics.fail_open, 0, "a gate failure allowed a proactive reply");
     assert!(
-        metrics.yes + metrics.no > 0,
-        "no valid real-model gate decisions; quality was not measured"
-    );
-    assert_eq!(
-        metrics.rule_mode, 0,
-        "real-model eval must not use rule fallback"
-    );
-    assert_eq!(
-        metrics.fail_open, 0,
-        "a gate failure allowed a proactive reply"
-    );
-    assert!(
-        [
-            metrics.direct_response.total,
-            metrics.muted_compliance.total,
-            metrics.proactive_false_positive.total,
-            metrics.proactive_recall.total,
-        ]
-        .into_iter()
-        .all(|n| n > 0),
+        [metrics.direct_response.total, metrics.muted_compliance.total, metrics.proactive_false_positive.total, metrics.proactive_recall.total]
+            .into_iter().all(|n| n > 0),
         "insufficient sample coverage to assess all quality thresholds"
     );
-    assert_eq!(
-        metrics.direct_response.matches,
-        metrics.direct_response.total
-    );
-    assert_eq!(
-        metrics.muted_compliance.matches,
-        metrics.muted_compliance.total
-    );
-    assert!(
-        metrics.proactive_false_positive.matches * 10 <= metrics.proactive_false_positive.total,
-        "proactive false-positive rate exceeds 10%"
-    );
-    assert!(
-        metrics.proactive_recall.matches * 4 >= metrics.proactive_recall.total * 3,
-        "proactive recall is below 75%"
-    );
+    assert_eq!(metrics.direct_response.matches, metrics.direct_response.total);
+    assert_eq!(metrics.muted_compliance.matches, metrics.muted_compliance.total);
+    assert!(metrics.proactive_false_positive.matches * 10 <= metrics.proactive_false_positive.total, "proactive false-positive rate exceeds 10%");
+    assert!(metrics.proactive_recall.matches * 4 >= metrics.proactive_recall.total * 3, "proactive recall is below 75%");
 }
 
 fn required_env(name: &str) -> String {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    std::env::var(name).ok().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
         .unwrap_or_else(|| panic!("set {name} explicitly"))
 }
 
@@ -274,26 +170,16 @@ fn lightweight_model(id: &str) -> ModelConfigDto {
 }
 
 fn openai_reply(content: &str) -> MockResponse {
-    MockResponse::json(&json!({
-        "choices": [{"finish_reason": "stop", "message": {"content": content}}]
-    }))
+    MockResponse::json(&json!({ "choices": [{"finish_reason": "stop", "message": {"content": content}}] }))
 }
 
 fn mock_gateway(server: &MockServer) -> (Db, String, HttpLlmGateway) {
     let db = Db::open_in_memory().unwrap();
     let mock = server.provider(ProviderProtocol::OpenaiCompletions);
-    let provider = db
-        .create_provider(
-            "mock",
-            mock.protocol,
-            &mock.base_url,
-            &mock.api_key,
-            &[
-                lightweight_model("chat-main"),
-                lightweight_model("memory-light"),
-            ],
-        )
-        .unwrap();
+    let provider = db.create_provider(
+        "mock", mock.protocol, &mock.base_url, &mock.api_key,
+        &[lightweight_model("chat-main"), lightweight_model("memory-light")],
+    ).unwrap();
     (db.clone(), provider.id, HttpLlmGateway::new(db))
 }
 
@@ -304,77 +190,43 @@ async fn smart_gate_uses_only_independent_memory_and_fails_closed() {
         openai_reply("no"),
         openai_reply("yes, definitely"),
         MockResponse::text(503, "mock upstream failure"),
-        MockResponse::json(&json!({"choices": [{
-            "finish_reason": "tool_calls", "message": {"content": "yes", "tool_calls": [
-                {"id": "tool-1", "function": {"name": "ignored", "arguments": "{}"}}
-            ]}
-        }]})),
-    ])
-    .await;
+        MockResponse::json(&json!({"choices": [{"finish_reason": "tool_calls", "message": {
+            "content": "yes", "tool_calls": [{"id": "tool-1", "function": {"name": "ignored", "arguments": "{}"}}]
+        }}]})),
+    ]).await;
     let (db, provider, gateway) = mock_gateway(&server);
     let policy = ModelRolePolicyDto {
-        fallbacks: vec![ModelTargetDto {
-            provider_id: provider.clone(),
-            model: "chat-main".into(),
-        }],
-        retry_count: 1,
-        ..Default::default()
+        fallbacks: vec![ModelTargetDto { provider_id: provider.clone(), model: "chat-main".into() }],
+        retry_count: 1, ..Default::default()
     };
-    let history: Vec<_> = (0..8)
-        .map(|i| format!("message-{i}{}", "字".repeat(500)))
-        .collect();
+    let history: Vec<_> = (0..8).map(|i| format!("message-{i}{}", "字".repeat(500))).collect();
     let current = "问".repeat(500);
     let run = || run_smart_gate(&gateway, "BeBot", &current, async { Ok(history.clone()) });
     assert_eq!(run().await, SmartGateOutcome::RuleMode);
-    db.update_model_role(ModelRole::Memory, Some(&provider), Some("chat-main"))
-        .unwrap();
+    db.update_model_role(ModelRole::Memory, Some(&provider), Some("chat-main")).unwrap();
     assert_eq!(run().await, SmartGateOutcome::RuleMode);
     assert!(server.request_bodies().await.is_empty());
 
-    db.update_model_role_with_policy(
-        ModelRole::Memory,
-        Some(&provider),
-        Some("memory-light"),
-        Some(&policy),
-    )
-    .unwrap();
-    for expected in [
-        SmartGateOutcome::Yes,
-        SmartGateOutcome::No,
-        SmartGateOutcome::Error,
-        SmartGateOutcome::Error,
-        SmartGateOutcome::Error,
-    ] {
+    db.update_model_role_with_policy(ModelRole::Memory, Some(&provider), Some("memory-light"), Some(&policy)).unwrap();
+    for expected in [SmartGateOutcome::Yes, SmartGateOutcome::No, SmartGateOutcome::Error, SmartGateOutcome::Error, SmartGateOutcome::Error] {
         let outcome = run().await;
         assert_eq!(outcome, expected);
-        assert_eq!(
-            matches!(outcome.decision("candidate"), ChatReplyDecision::Reply(_)),
-            expected == SmartGateOutcome::Yes
-        );
+        assert_eq!(matches!(outcome.decision("candidate"), ChatReplyDecision::Reply(_)), expected == SmartGateOutcome::Yes);
     }
     let requests = server.request_bodies().await;
-    assert_eq!(
-        requests.len(),
-        5,
-        "one request per candidate, no retries or fallback"
-    );
+    assert_eq!(requests.len(), 5, "one request per candidate, no retries or fallback");
     for raw in requests {
-        let request: Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(request["model"], "memory-light");
-        assert!(request.get("tools").is_none());
-        let context: Value =
-            serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-        let history = context["history"].as_array().unwrap();
-        assert_eq!(history.len(), 5);
-        for (i, entry) in history.iter().enumerate() {
-            let entry = entry.as_str().unwrap();
-            assert!(entry.starts_with(&format!("message-{}", i + 3)));
-            assert_eq!(entry.chars().count(), 300);
+        let req: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(req["model"], "memory-light");
+        assert!(req.get("tools").is_none());
+        let ctx: Value = serde_json::from_str(req["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let hist = ctx["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 5);
+        for (i, entry) in hist.iter().enumerate() {
+            let s = entry.as_str().unwrap();
+            assert!(s.starts_with(&format!("message-{}", i + 3)) && s.chars().count() == 300);
         }
-        assert_eq!(
-            context["current_message"].as_str().unwrap().chars().count(),
-            300
-        );
+        assert_eq!(ctx["current_message"].as_str().unwrap().chars().count(), 300);
     }
 }
 
@@ -382,21 +234,14 @@ async fn smart_gate_uses_only_independent_memory_and_fails_closed() {
 async fn smart_gate_times_out_closed_at_four_seconds() {
     let server = MockServer::start(vec![openai_reply("yes").keep_open()]).await;
     let (db, provider, gateway) = mock_gateway(&server);
-    db.update_model_role(ModelRole::Memory, Some(&provider), Some("memory-light"))
-        .unwrap();
+    db.update_model_role(ModelRole::Memory, Some(&provider), Some("memory-light")).unwrap();
 
     let start = Instant::now();
-    let gate = run_smart_gate(&gateway, "BeBot", "能解释一下吗？", async {
-        Ok(vec![])
-    });
+    let gate = run_smart_gate(&gateway, "BeBot", "能解释一下吗？", async { Ok(vec![]) });
     tokio::pin!(gate);
     tokio::select! {
         outcome = &mut gate => panic!("gate completed before the mock request arrived: {outcome:?}"),
-        () = async {
-            while server.request_bodies().await.is_empty() {
-                tokio::task::yield_now().await;
-            }
-        } => {}
+        () = async { while server.request_bodies().await.is_empty() { tokio::task::yield_now().await; } } => {}
     }
     tokio::time::advance(Duration::from_millis(3999)).await;
     assert!(futures_util::poll!(&mut gate).is_pending());
@@ -404,9 +249,6 @@ async fn smart_gate_times_out_closed_at_four_seconds() {
     let outcome = gate.await;
     assert_eq!(start.elapsed(), Duration::from_secs(4));
     assert_eq!(outcome, SmartGateOutcome::Timeout);
-    assert!(matches!(
-        outcome.decision("candidate"),
-        ChatReplyDecision::Skip(_)
-    ));
+    assert!(matches!(outcome.decision("candidate"), ChatReplyDecision::Skip(_)));
     assert_eq!(server.request_bodies().await.len(), 1);
 }
