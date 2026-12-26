@@ -1,9 +1,12 @@
+use std::sync::atomic::Ordering;
+
 use chrono::{
     DateTime, Datelike, Duration, Local, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
+use crate::db::cache::ChatPolicyCacheKey;
 use crate::db::{Db, format_display_time, now_iso};
 use crate::error::{AppError, AppResult};
 use crate::types::{
@@ -261,45 +264,64 @@ impl Db {
     // ── Soul Config ──────────────────────────────────────────────────────────
 
     pub fn get_soul_config(&self) -> AppResult<SoulConfigDto> {
+        let ver = self.versions.soul.load(Ordering::Acquire);
+        let today = Local::now().date_naive();
+        if let Ok(guard) = self.cache.read()
+            && guard.soul.0 == ver
+            && let Some((dto, day)) = &guard.soul.1
+            && *day == today
+        {
+            return Ok(dto.clone());
+        }
+
         let max_tool_rounds = self
             .get_setting(SETTING_MAX_TOOL_ROUNDS)?
             .and_then(|raw| raw.trim().parse::<i32>().ok())
             .map(normalize_max_tool_rounds)
             .unwrap_or(DEFAULT_MAX_TOOL_ROUNDS);
 
-        self.with_conn(|conn| {
-            let row = conn
-                .query_row(
-                    "SELECT bot_name, persona, speaking_style, boundaries, quiet_hours_start, quiet_hours_end, updated_at
-                     FROM soul_config WHERE id = 'default'",
-                    [],
-                    |r| {
-                        let updated: String = r.get(6)?;
-                        Ok(SoulConfigDto {
-                            bot_name: r.get(0)?,
-                            persona: r.get(1)?,
-                            speaking_style: r.get(2)?,
-                            boundaries: r.get(3)?,
-                            quiet_hours_start: r.get(4)?,
-                            quiet_hours_end: r.get(5)?,
-                            max_tool_rounds,
-                            updated_at: format_display_time(&updated),
-                        })
-                    },
-                )
+        let (loaded_ver, dto) = self.with_conn(|conn| {
+            let v = self.versions.soul.load(Ordering::Acquire);
+            let mut stmt = conn.prepare_cached(
+                "SELECT bot_name, persona, speaking_style, boundaries, quiet_hours_start, quiet_hours_end, updated_at
+                 FROM soul_config WHERE id = 'default'",
+            )?;
+            let row = stmt
+                .query_row([], |r| {
+                    let updated: String = r.get(6)?;
+                    Ok(SoulConfigDto {
+                        bot_name: r.get(0)?,
+                        persona: r.get(1)?,
+                        speaking_style: r.get(2)?,
+                        boundaries: r.get(3)?,
+                        quiet_hours_start: r.get(4)?,
+                        quiet_hours_end: r.get(5)?,
+                        max_tool_rounds,
+                        updated_at: format_display_time(&updated),
+                    })
+                })
                 .optional()?;
 
-            Ok(row.unwrap_or_else(|| SoulConfigDto {
-                bot_name: DEFAULT_BOT_NAME.to_string(),
-                persona: DEFAULT_PERSONA.to_string(),
-                speaking_style: DEFAULT_SPEAKING_STYLE.to_string(),
-                boundaries: DEFAULT_BOUNDARIES.to_string(),
-                quiet_hours_start: None,
-                quiet_hours_end: None,
-                max_tool_rounds,
-                updated_at: "刚刚".to_string(),
-            }))
-        })
+            Ok((
+                v,
+                row.unwrap_or_else(|| SoulConfigDto {
+                    bot_name: DEFAULT_BOT_NAME.to_string(),
+                    persona: DEFAULT_PERSONA.to_string(),
+                    speaking_style: DEFAULT_SPEAKING_STYLE.to_string(),
+                    boundaries: DEFAULT_BOUNDARIES.to_string(),
+                    quiet_hours_start: None,
+                    quiet_hours_end: None,
+                    max_tool_rounds,
+                    updated_at: "刚刚".to_string(),
+                }),
+            ))
+        })?;
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.soul.load(Ordering::Acquire) == loaded_ver
+        {
+            guard.soul = (loaded_ver, Some((dto.clone(), today)));
+        }
+        Ok(dto)
     }
 
     pub fn update_soul_config(&self, req: &UpdateSoulConfigRequest) -> AppResult<SoulConfigDto> {
@@ -643,56 +665,88 @@ impl Db {
         fallback_title: &str,
     ) -> AppResult<ChatPolicyDto> {
         let needle = external_id.trim();
+        let ver = self.versions.policies.load(Ordering::Acquire);
+        let today = Local::now().date_naive();
+        let cache_key = ChatPolicyCacheKey {
+            channel,
+            external_id_lower: needle.to_lowercase(),
+            is_group,
+            fallback_title: fallback_title.to_string(),
+        };
+        if let Ok(guard) = self.cache.read()
+            && guard.chat_policies.0 == ver
+            && let Some((dto, day)) = guard.chat_policies.1.get(&cache_key)
+            && *day == today
+        {
+            return Ok(dto.clone());
+        }
+
         let default_mode = if is_group {
             ChatReplyMode::MentionOnly
         } else {
             ChatReplyMode::Active
         };
 
-        self.with_conn(|conn| {
-            let row = conn
+        let (loaded_ver, dto) = self.with_conn(|conn| {
+            let v = self.versions.policies.load(Ordering::Acquire);
+            let mut stmt = conn.prepare_cached(
+                "SELECT c.id, cp.channel, cp.external_id, cp.is_group,
+                        COALESCE(NULLIF(trim(c.title), ''), ?3),
+                        cp.reply_mode, cp.cooldown_seconds, cp.daily_proactive_limit,
+                        cp.quiet_hours_start, cp.quiet_hours_end,
+                        cp.trigger_keywords, cp.context_history_limit, cp.reply_length,
+                        cp.custom_instruction, cp.allow_tools, cp.allow_image_gen,
+                        cp.allow_routine_tools, cp.enable_memory_digest,
+                        cp.allow_cross_chat_memory, cp.updated_at
+                 FROM chat_policies cp
+                 LEFT JOIN conversations c
+                   ON c.channel = cp.channel AND lower(c.external_id) = lower(cp.external_id)
+                 WHERE cp.channel = ?1 AND lower(cp.external_id) = lower(?2)",
+            )?;
+            let row = stmt
                 .query_row(
-                    "SELECT c.id, cp.channel, cp.external_id, cp.is_group,
-                            COALESCE(NULLIF(trim(c.title), ''), ?3),
-                            cp.reply_mode, cp.cooldown_seconds, cp.daily_proactive_limit,
-                            cp.quiet_hours_start, cp.quiet_hours_end,
-                            cp.trigger_keywords, cp.context_history_limit, cp.reply_length,
-                            cp.custom_instruction, cp.allow_tools, cp.allow_image_gen,
-                            cp.allow_routine_tools, cp.enable_memory_digest,
-                            cp.allow_cross_chat_memory, cp.updated_at
-                     FROM chat_policies cp
-                     LEFT JOIN conversations c
-                       ON c.channel = cp.channel AND lower(c.external_id) = lower(cp.external_id)
-                     WHERE cp.channel = ?1 AND lower(cp.external_id) = lower(?2)",
                     params![channel.as_str(), needle, fallback_title],
                     map_chat_policy_row,
                 )
                 .optional()?;
 
-            Ok(row.unwrap_or_else(|| ChatPolicyDto {
-                id: format!("{}:{needle}", channel.as_str()),
-                conversation_id: None,
-                channel,
-                external_id: needle.to_string(),
-                is_group,
-                title: fallback_title.to_string(),
-                reply_mode: default_mode,
-                cooldown_seconds: 120,
-                daily_proactive_limit: 20,
-                quiet_hours_start: None,
-                quiet_hours_end: None,
-                trigger_keywords: String::new(),
-                context_history_limit: CONTEXT_HISTORY_LIMIT_INHERIT,
-                reply_length: ChatReplyLengthPreference::Global,
-                custom_instruction: String::new(),
-                allow_tools: true,
-                allow_image_gen: true,
-                allow_routine_tools: true,
-                enable_memory_digest: true,
-                allow_cross_chat_memory: true,
-                updated_at: "默认".to_string(),
-            }))
-        })
+            Ok((
+                v,
+                row.unwrap_or_else(|| ChatPolicyDto {
+                    id: format!("{}:{needle}", channel.as_str()),
+                    conversation_id: None,
+                    channel,
+                    external_id: needle.to_string(),
+                    is_group,
+                    title: fallback_title.to_string(),
+                    reply_mode: default_mode,
+                    cooldown_seconds: 120,
+                    daily_proactive_limit: 20,
+                    quiet_hours_start: None,
+                    quiet_hours_end: None,
+                    trigger_keywords: String::new(),
+                    context_history_limit: CONTEXT_HISTORY_LIMIT_INHERIT,
+                    reply_length: ChatReplyLengthPreference::Global,
+                    custom_instruction: String::new(),
+                    allow_tools: true,
+                    allow_image_gen: true,
+                    allow_routine_tools: true,
+                    enable_memory_digest: true,
+                    allow_cross_chat_memory: true,
+                    updated_at: "默认".to_string(),
+                }),
+            ))
+        })?;
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.policies.load(Ordering::Acquire) == loaded_ver
+        {
+            if guard.chat_policies.0 != loaded_ver {
+                guard.chat_policies.1.clear();
+                guard.chat_policies.0 = loaded_ver;
+            }
+            guard.chat_policies.1.insert(cache_key, (dto.clone(), today));
+        }
+        Ok(dto)
     }
 
     /// Resolve a policy for a concrete conversation. Policy settings remain shared by
@@ -825,10 +879,22 @@ impl Db {
     // ── Memory Digest Schedule & Cursors ─────────────────────────────────────
 
     pub fn get_memory_digest_config(&self) -> AppResult<MemoryDigestConfigDto> {
-        let Some(raw) = self.get_setting(SETTING_MEMORY_DIGEST_CONFIG)? else {
-            return Ok(MemoryDigestConfigDto::default());
+        let ver = self.versions.settings.load(Ordering::Acquire);
+        if let Ok(guard) = self.cache.read()
+            && guard.digest_config.0 == ver
+            && let Some(cfg) = &guard.digest_config.1
+        {
+            return Ok(cfg.clone());
+        }
+        let cfg = match self.get_setting(SETTING_MEMORY_DIGEST_CONFIG)? {
+            Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            None => MemoryDigestConfigDto::default(),
         };
-        Ok(serde_json::from_str(&raw).unwrap_or_default())
+        let post_ver = self.versions.settings.load(Ordering::Acquire);
+        if let Ok(mut guard) = self.cache.write() {
+            guard.digest_config = (post_ver, Some(cfg.clone()));
+        }
+        Ok(cfg)
     }
 
     pub fn update_memory_digest_config(
@@ -1054,7 +1120,7 @@ impl Db {
                     created_at: r.get(6)?,
                 })
             };
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT seq, sender_role, sender_name, sender_handle, content, attachments_json, created_at
                  FROM messages
                  WHERE conversation_id = ?1 AND seq > ?2

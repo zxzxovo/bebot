@@ -1,10 +1,12 @@
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use rusqlite::{OptionalExtension, params};
 use uuid::Uuid;
 
-use super::{Db, format_display_time, now_iso};
+use super::{Db, format_display_time, format_display_time_with_today, now_iso};
 use crate::core::media::{MEDIA_URL_PREFIX, local_media_names, media_reference_name};
 use crate::error::{AppError, AppResult};
 use crate::types::{
@@ -119,30 +121,29 @@ impl Db {
 
     pub fn get_conversation(&self, id: &str) -> AppResult<Option<ConversationRecord>> {
         self.with_conn(|conn| {
-            conn.query_row(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, channel, channel_account_id, external_id, title, is_group,
                         participants_json, last_message_preview, updated_at
                  FROM conversations WHERE id = ?1",
-                params![id],
-                |row| {
-                    let channel_str: String = row.get(1)?;
-                    let is_group_int: i64 = row.get(5)?;
-                    let participants_json: String = row.get(6)?;
-                    let participants: Vec<String> =
-                        serde_json::from_str(&participants_json).unwrap_or_default();
-                    Ok(ConversationRecord {
-                        id: row.get(0)?,
-                        channel: ChannelKind::from_db(&channel_str),
-                        channel_account_id: row.get(2)?,
-                        external_id: row.get(3)?,
-                        title: row.get(4)?,
-                        is_group: is_group_int != 0,
-                        participants,
-                        last_message_preview: row.get(7)?,
-                        updated_at: row.get(8)?,
-                    })
-                },
-            )
+            )?;
+            stmt.query_row(params![id], |row| {
+                let channel_str: String = row.get(1)?;
+                let is_group_int: i64 = row.get(5)?;
+                let participants_json: String = row.get(6)?;
+                let participants: Vec<String> =
+                    serde_json::from_str(&participants_json).unwrap_or_default();
+                Ok(ConversationRecord {
+                    id: row.get(0)?,
+                    channel: ChannelKind::from_db(&channel_str),
+                    channel_account_id: row.get(2)?,
+                    external_id: row.get(3)?,
+                    title: row.get(4)?,
+                    is_group: is_group_int != 0,
+                    participants,
+                    last_message_preview: row.get(7)?,
+                    updated_at: row.get(8)?,
+                })
+            })
             .optional()
             .map_err(Into::into)
         })
@@ -364,7 +365,7 @@ impl Db {
         for_context: bool,
     ) -> AppResult<Vec<ChatMessageDto>> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, conversation_id, sender_role, sender_name, content,
                         memory_refs_json, tool_calls_json, attachments_json, reply_to_json, created_at,
                         sender_handle, delivery_status
@@ -383,6 +384,7 @@ impl Db {
                  )
                  ORDER BY created_at ASC, seq ASC",
             )?;
+            let today = (!for_context).then(|| Local::now().date_naive());
             let rows = stmt.query_map(params![conversation_id, limit as i64, before_id, for_context], |row| {
                 let mem_json: String = row.get(5)?;
                 let tool_json: String = row.get(6)?;
@@ -391,22 +393,35 @@ impl Db {
                 let created_at: String = row.get(9)?;
                 let sender_handle: Option<String> = row.get(10)?;
                 let delivery_status: Option<String> = row.get(11)?;
-                let memory_refs: Vec<MemoryRefDto> =
-                    serde_json::from_str(&mem_json).unwrap_or_default();
-                let tool_calls: Vec<ToolCallDto> =
-                    serde_json::from_str(&tool_json).unwrap_or_default();
-                let attachments: Vec<AttachmentDto> =
-                    serde_json::from_str(&attachments_json).unwrap_or_default();
+                let memory_refs: Vec<MemoryRefDto> = if mem_json == "[]" {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&mem_json).unwrap_or_default()
+                };
+                let tool_calls: Vec<ToolCallDto> = if tool_json == "[]" {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&tool_json).unwrap_or_default()
+                };
+                let attachments: Vec<AttachmentDto> = if attachments_json == "[]" {
+                    Vec::new()
+                } else {
+                    serde_json::from_str(&attachments_json).unwrap_or_default()
+                };
                 let reply_to: Option<MessageQuoteDto> = reply_to_json
                     .as_deref()
                     .and_then(|raw| serde_json::from_str(raw).ok());
+                let sent_at = match today {
+                    Some(day) => format_display_time_with_today(&created_at, day),
+                    None => String::new(),
+                };
                 Ok(ChatMessageDto {
                     id: row.get(0)?,
                     conversation_id: row.get(1)?,
                     sender_role: row.get(2)?,
                     sender_name: row.get(3)?,
                     content: row.get(4)?,
-                    sent_at: format_display_time(&created_at),
+                    sent_at,
                     memory_refs,
                     tool_calls,
                     attachments,
@@ -658,13 +673,12 @@ impl Db {
             // preview: a preview that cannot be written must not leave a committed message
             // behind, and the three statements share a single commit instead of three.
             let tx = conn.unchecked_transaction()?;
-            let channel: Option<String> = tx
-                .query_row(
-                    "SELECT channel FROM conversations WHERE id = ?1",
-                    params![conversation_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
+            let channel: Option<String> = {
+                let mut stmt =
+                    tx.prepare_cached("SELECT channel FROM conversations WHERE id = ?1")?;
+                stmt.query_row(params![conversation_id], |row| row.get(0))
+                    .optional()?
+            };
             let tracked = sender_role == "assistant"
                 && channel.as_deref().is_some_and(|ch| ch != ChannelKind::Web.as_str());
             let delivery_status = tracked.then_some(if generation_error.is_some() {
@@ -674,19 +688,35 @@ impl Db {
             });
             let delivery_detail = generation_error.filter(|_| tracked);
 
-            tx.execute(
-                "INSERT INTO messages
-                 (id, conversation_id, external_id, sender_role, sender_name, sender_handle, content, memory_refs_json, tool_calls_json, attachments_json, reply_to_json, created_at, seq, delivery_status, delivery_detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                         (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages), ?13, ?14)",
-                params![id, conversation_id, external_id, sender_role, sender_name, clean_handle, content, mem_json, tool_json, attachments_json, reply_to_json, now, delivery_status.map(|s| s.as_str()), delivery_detail],
-            )?;
-            tx.execute(
-                "UPDATE conversations
-                 SET last_message_preview = COALESCE(?2, last_message_preview), updated_at = ?3
-                 WHERE id = ?1",
-                params![conversation_id, (delivery_status != Some(DeliveryStatus::Failed)).then_some(preview), now],
-            )?;
+            {
+                let mut stmt = tx.prepare_cached(
+                    "INSERT INTO messages
+                     (id, conversation_id, external_id, sender_role, sender_name, sender_handle, content, memory_refs_json, tool_calls_json, attachments_json, reply_to_json, created_at, seq, delivery_status, delivery_detail)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                             (SELECT COALESCE(MAX(seq), 0) + 1 FROM messages), ?13, ?14)",
+                )?;
+                stmt.execute(params![id, conversation_id, external_id, sender_role, sender_name, clean_handle, content, mem_json, tool_json, attachments_json, reply_to_json, now, delivery_status.map(|s| s.as_str()), delivery_detail])?;
+            }
+            self.versions
+                .suppress_conv_preview
+                .store(true, Ordering::Relaxed);
+            let update_res = (|| -> rusqlite::Result<()> {
+                let mut stmt = tx.prepare_cached(
+                    "UPDATE conversations
+                     SET last_message_preview = COALESCE(?2, last_message_preview), updated_at = ?3
+                     WHERE id = ?1",
+                )?;
+                stmt.execute(params![
+                    conversation_id,
+                    (delivery_status != Some(DeliveryStatus::Failed)).then_some(preview),
+                    now
+                ])?;
+                Ok(())
+            })();
+            self.versions
+                .suppress_conv_preview
+                .store(false, Ordering::Relaxed);
+            update_res?;
             tx.commit()?;
             Ok(delivery_status)
         })?;
@@ -913,12 +943,21 @@ impl Db {
 
     /// Distinct user sender `(sender_name, sender_handle)` pairs in a conversation, ordered from
     /// most recently active to oldest so bot @-mention resolution prefers current handles/names.
-    pub fn list_recent_conversation_sender_identities(
+    pub(crate) fn cached_conversation_sender_identities(
         &self,
         conversation_id: &str,
-    ) -> AppResult<Vec<(String, String)>> {
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+    ) -> AppResult<Arc<Vec<(String, String)>>> {
+        let ver = self.versions.messages.load(Ordering::Acquire);
+        if let Ok(guard) = self.cache.read()
+            && guard.sender_identities.0 == ver
+            && let Some(list) = guard.sender_identities.1.get(conversation_id)
+        {
+            return Ok(Arc::clone(list));
+        }
+
+        let (loaded_ver, list) = self.with_conn(|conn| {
+            let v = self.versions.messages.load(Ordering::Acquire);
+            let mut stmt = conn.prepare_cached(
                 "SELECT sender_name, sender_handle
                  FROM messages
                  WHERE conversation_id = ?1
@@ -935,8 +974,21 @@ impl Db {
             for row in rows {
                 out.push(row?);
             }
-            Ok(out)
-        })
+            Ok((v, Arc::new(out)))
+        })?;
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.messages.load(Ordering::Acquire) == loaded_ver
+        {
+            if guard.sender_identities.0 != loaded_ver {
+                guard.sender_identities.1.clear();
+                guard.sender_identities.0 = loaded_ver;
+            }
+            guard
+                .sender_identities
+                .1
+                .insert(conversation_id.to_string(), Arc::clone(&list));
+        }
+        Ok(list)
     }
 
     /// Distinct senders mapped to their latest non-empty handle, in first-seen order.

@@ -1,9 +1,13 @@
 use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use uuid::Uuid;
 
+use crate::db::cache::{EpisodesIndex, IndexedEpisode, IndexedLore, LoreIndex, PeopleIndex};
 use crate::db::soul::memory_dedupe_key;
 use crate::db::{Db, format_display_time, now_iso};
 use crate::error::{AppError, AppResult};
@@ -91,6 +95,64 @@ impl Db {
 
     pub fn list_people(&self) -> AppResult<Vec<PersonDto>> {
         self.with_conn(Self::list_people_conn)
+    }
+
+    /// Cached, pre-indexed people snapshot for hot-path retrieval and mention resolution.
+    pub(crate) fn people_index(&self) -> AppResult<Arc<PeopleIndex>> {
+        let ver = self.versions.people.load(Ordering::Acquire);
+        if let Ok(guard) = self.cache.read()
+            && guard.people.0 == ver
+            && let Some(idx) = &guard.people.1
+        {
+            return Ok(Arc::clone(idx));
+        }
+
+        let (loaded_ver, idx) = self.with_conn(|conn| {
+            let v = self.versions.people.load(Ordering::Acquire);
+            let mut id_stmt = conn.prepare_cached(
+                "SELECT id, person_id, channel, handle, display_name
+                 FROM person_identities
+                 ORDER BY created_at ASC",
+            )?;
+            let mut ident_map: HashMap<String, Vec<PlatformIdentityDto>> = HashMap::new();
+            for row in id_stmt.query_map([], Self::identity_from_row)? {
+                let (pid, ident) = row?;
+                ident_map.entry(pid).or_default().push(ident);
+            }
+
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, name, nickname, relationship, summary, traits_json
+                 FROM people
+                 ORDER BY last_seen_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let traits_json: String = row.get(5)?;
+                Ok(PersonDto {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    nickname: row.get(2)?,
+                    relationship: row.get(3)?,
+                    summary: row.get(4)?,
+                    traits: serde_json::from_str(&traits_json).unwrap_or_default(),
+                    identities: Vec::new(),
+                    last_seen_at: String::new(),
+                })
+            })?;
+            let mut people = Vec::new();
+            for item in rows {
+                let mut p = item?;
+                p.identities = ident_map.remove(&p.id).unwrap_or_default();
+                people.push(p);
+            }
+            Ok((v, Arc::new(PeopleIndex::build(people))))
+        })?;
+
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.people.load(Ordering::Acquire) == loaded_ver
+        {
+            guard.people = (loaded_ver, Some(Arc::clone(&idx)));
+        }
+        Ok(idx)
     }
 
     /// Identities of one person, in the same `created_at` order the list read gives them.
@@ -300,15 +362,44 @@ impl Db {
 
     pub(crate) fn touch_person_seen_conn(conn: &Connection, id: &str) -> AppResult<()> {
         let now = now_iso();
-        conn.execute(
-            "UPDATE people SET last_seen_at = ?2 WHERE id = ?1",
-            params![id, now],
-        )?;
+        let mut stmt = conn.prepare_cached("UPDATE people SET last_seen_at = ?2 WHERE id = ?1")?;
+        stmt.execute(params![id, now])?;
         Ok(())
     }
 
     pub fn touch_person_seen(&self, id: &str) -> AppResult<()> {
-        self.with_conn(|conn| Self::touch_person_seen_conn(conn, id))
+        if let Ok(guard) = self.cache.read()
+            && let Some((last_id, at)) = &guard.last_touched_person
+            && last_id == id
+            && at.elapsed() < std::time::Duration::from_secs(1)
+        {
+            return Ok(());
+        }
+        // Keep the people index warm when touching the same speaker's timestamp; ordering changes
+        // only matter when a different person becomes most recent, and display resolution is 1 min.
+        let prev_same = self
+            .cache
+            .read()
+            .ok()
+            .and_then(|g| g.last_touched_person.as_ref().map(|(lid, _)| lid == id))
+            .unwrap_or(false);
+        if prev_same {
+            self.versions
+                .suppress_people_touch
+                .store(true, Ordering::Relaxed);
+        }
+        let res = self.with_conn(|conn| Self::touch_person_seen_conn(conn, id));
+        if prev_same {
+            self.versions
+                .suppress_people_touch
+                .store(false, Ordering::Relaxed);
+        }
+        if res.is_ok()
+            && let Ok(mut guard) = self.cache.write()
+        {
+            guard.last_touched_person = Some((id.to_string(), Instant::now()));
+        }
+        res
     }
 
     pub fn delete_person(&self, id: &str) -> AppResult<()> {
@@ -551,7 +642,7 @@ impl Db {
         person_id: &str,
         limit: usize,
     ) -> AppResult<Vec<PersonMemoryDto>> {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, person_id, event_date, event_text, source_label, conversation_id, created_at
              FROM person_memories
              WHERE person_id = ?1
@@ -916,6 +1007,67 @@ impl Db {
         self.with_conn(Self::list_lore_conn)
     }
 
+    /// Cached, pre-lowercased lore snapshot with inverted token index for hot-path retrieval.
+    pub(crate) fn lore_index(&self) -> AppResult<Arc<LoreIndex>> {
+        let ver = self.versions.lore.load(Ordering::Acquire);
+        if let Ok(guard) = self.cache.read()
+            && guard.lore.0 == ver
+            && let Some(idx) = &guard.lore.1
+        {
+            return Ok(Arc::clone(idx));
+        }
+
+        let (loaded_ver, idx) = self.with_conn(|conn| {
+            let v = self.versions.lore.load(Ordering::Acquire);
+            let sql = format!(
+                "SELECT id, group_name, channel, conversation_id,
+                        phrase, meaning, origin
+                 FROM group_lore l
+                 WHERE NOT l.private_source AND NOT {}
+                 ORDER BY updated_at DESC",
+                Self::PRIVATE_LORE_SOURCE,
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map([], |row| {
+                let group_name: String = row.get(1)?;
+                let ch_str: String = row.get(2)?;
+                let phrase: String = row.get(4)?;
+                let meaning: String = row.get(5)?;
+                let phrase_lower = phrase.trim().to_lowercase();
+                let search_text_lower = format!("{phrase} {meaning}").to_lowercase();
+                let group_name_lower = group_name.trim().to_lowercase();
+                Ok(IndexedLore {
+                    dto: GroupLoreDto {
+                        id: row.get(0)?,
+                        group_name,
+                        channel: ChannelKind::from_db(&ch_str),
+                        conversation_id: row.get(3)?,
+                        source_missing: false,
+                        phrase,
+                        meaning,
+                        origin: row.get(6)?,
+                        updated_at: String::new(),
+                    },
+                    phrase_lower,
+                    search_text_lower,
+                    group_name_lower,
+                })
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok((v, Arc::new(LoreIndex::build(out))))
+        })?;
+
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.lore.load(Ordering::Acquire) == loaded_ver
+        {
+            guard.lore = (loaded_ver, Some(Arc::clone(&idx)));
+        }
+        Ok(idx)
+    }
+
     /// One lore row by primary key: the edit path's source lookup reads that row instead of
     /// building every lore DTO in the table.
     pub(crate) fn get_lore_conn(conn: &Connection, id: &str) -> AppResult<Option<GroupLoreDto>> {
@@ -1109,23 +1261,47 @@ impl Db {
         if title_lower.is_empty() {
             return Ok(false);
         }
-        self.with_conn(|conn| {
+        let ver = self.versions.conversations.load(Ordering::Acquire);
+        if let Ok(guard) = self.cache.read()
+            && guard.scope_titles.0 == ver
+            && let Some(map) = &guard.scope_titles.1
+        {
+            return Ok(map
+                .get(&(channel, title_lower.to_string()))
+                .and_then(Option::as_deref)
+                == Some(conversation_id));
+        }
+
+        let (loaded_ver, map) = self.with_conn(|conn| {
+            let v = self.versions.conversations.load(Ordering::Acquire);
             let mut stmt =
-                conn.prepare("SELECT id, title FROM conversations WHERE channel = ?1")?;
-            let mut rows = stmt.query([channel.as_str()])?;
-            let mut found = false;
+                conn.prepare_cached("SELECT id, channel, title FROM conversations")?;
+            let mut rows = stmt.query([])?;
+            let mut map: HashMap<(ChannelKind, String), Option<String>> = HashMap::new();
             while let Some(row) = rows.next()? {
-                let title: String = row.get(1)?;
-                if title.trim().to_lowercase() == title_lower {
-                    let id: String = row.get(0)?;
-                    if id != conversation_id {
-                        return Ok(false);
-                    }
-                    found = true;
+                let id: String = row.get(0)?;
+                let ch = ChannelKind::from_db(&row.get::<_, String>(1)?);
+                let title = row.get::<_, String>(2)?.trim().to_lowercase();
+                if title.is_empty() {
+                    continue;
+                }
+                let entry = map.entry((ch, title)).or_insert_with(|| Some(id.clone()));
+                if entry.as_deref() != Some(id.as_str()) {
+                    *entry = None;
                 }
             }
-            Ok(found)
-        })
+            Ok((v, map))
+        })?;
+        let out = map
+            .get(&(channel, title_lower.to_string()))
+            .and_then(Option::as_deref)
+            == Some(conversation_id);
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.conversations.load(Ordering::Acquire) == loaded_ver
+        {
+            guard.scope_titles = (loaded_ver, Some(map));
+        }
+        Ok(out)
     }
 
     pub(crate) fn upsert_lore_from_digest_conn(
@@ -1268,6 +1444,70 @@ impl Db {
 
     pub fn list_episodes(&self) -> AppResult<Vec<EpisodeDto>> {
         self.with_conn(Self::list_episodes_conn)
+    }
+
+    /// Cached, pre-lowercased episodes snapshot with inverted token index for hot-path retrieval.
+    /// Avoids executing a write `UPDATE` on read by computing stale status lazily in memory.
+    pub(crate) fn episodes_index(&self) -> AppResult<Arc<EpisodesIndex>> {
+        let ver = self.versions.episodes.load(Ordering::Acquire);
+        if let Ok(guard) = self.cache.read()
+            && guard.episodes.0 == ver
+            && let Some(idx) = &guard.episodes.1
+        {
+            return Ok(Arc::clone(idx));
+        }
+
+        let (loaded_ver, idx) = self.with_conn(|conn| {
+            let v = self.versions.episodes.load(Ordering::Acquire);
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, title, scope_label, channel, conversation_id,
+                        status, summary, updated_at
+                 FROM episodes
+                 ORDER BY CASE status WHEN 'open' THEN 0 WHEN 'stale' THEN 1 ELSE 2 END,
+                          updated_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                let title: String = row.get(1)?;
+                let scope_label: String = row.get(2)?;
+                let ch_str: String = row.get(3)?;
+                let status_str: String = row.get(5)?;
+                let summary: String = row.get(6)?;
+                let updated: String = row.get(7)?;
+                let updated_at_utc = DateTime::parse_from_rfc3339(&updated)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc));
+                let scope_label_lower = scope_label.trim().to_lowercase();
+                let search_text_lower = format!("{title} {summary}").to_lowercase();
+                Ok(IndexedEpisode {
+                    dto: EpisodeDto {
+                        id: row.get(0)?,
+                        title,
+                        scope_label,
+                        channel: ChannelKind::from_db(&ch_str),
+                        conversation_id: row.get(4)?,
+                        source_missing: false,
+                        status: EpisodeStatus::from_db(&status_str),
+                        summary,
+                        updated_at: String::new(),
+                    },
+                    updated_at_utc,
+                    scope_label_lower,
+                    search_text_lower,
+                })
+            })?;
+            let mut out = Vec::new();
+            for item in rows {
+                out.push(item?);
+            }
+            Ok((v, Arc::new(EpisodesIndex::build(out))))
+        })?;
+
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.episodes.load(Ordering::Acquire) == loaded_ver
+        {
+            guard.episodes = (loaded_ver, Some(Arc::clone(&idx)));
+        }
+        Ok(idx)
     }
 
     /// One `episodes` row in the DTO shape both the list and the single-row read return.

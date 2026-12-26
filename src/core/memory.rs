@@ -10,6 +10,7 @@ use tokio::time::Instant;
 
 use crate::core::llm::{ChatTurn, LlmGateway, LlmRequest};
 use crate::core::media::{ImageBudget, MediaStore, role_uses_images};
+use crate::db::cache::{episode_stale_cutoff, is_cjk, is_stop_bigram};
 use crate::db::soul::{DigestMessageRow, memory_dedupe_key};
 use crate::db::{ConversationRecord, Db, DigestWrite};
 use crate::error::{AppError, AppResult};
@@ -120,6 +121,24 @@ impl MemoryScope {
                         .legacy_title
                         .as_ref()
                         .is_some_and(|title| *title == label.trim().to_lowercase())
+            }
+        }
+    }
+
+    fn owns_lower(
+        &self,
+        conversation_id: Option<&str>,
+        channel: ChannelKind,
+        label_lower: &str,
+    ) -> bool {
+        match conversation_id {
+            Some(id) => id == self.conversation_id,
+            None => {
+                channel == self.channel
+                    && self
+                        .legacy_title
+                        .as_deref()
+                        .is_some_and(|title| title == label_lower)
             }
         }
     }
@@ -416,95 +435,226 @@ fn retrieve_memory_context<'a>(
     recent_text: &str,
     scope: &MemoryScope,
 ) -> AppResult<RetrievedMemory> {
-    let all_people = db.list_people()?;
-    let all_lore = db.list_lore()?;
-    let all_episodes = db.list_episodes()?;
+    let people_idx = db.people_index()?;
+    let lore_idx = db.lore_index()?;
+    let episodes_idx = db.episodes_index()?;
 
     let recent_lower = recent_text.to_lowercase();
+    let query_tokens = QueryTokens::new(&recent_lower);
     let allow_cross_chat_memory = scope.allows_cross_chat();
-    let recall = PersonRecall::new(&all_people, conv, active_handles, [], speaker_names);
 
-    // Actual speakers come first. Participant display names never establish identity or scope.
-    let mut matched_people: Vec<PersonDto> = all_people
-        .iter()
-        .filter(|person| recall.is_active(person))
-        .take(MAX_PEOPLE_REFS)
-        .cloned()
-        .collect();
-    for person in &matched_people {
-        let _ = db.touch_person_seen(&person.id);
+    // 1. Resolve active speakers in O(|active_handles|) via pre-built channel/handle index.
+    let mut active_accounts: HashMap<usize, &str> = HashMap::new();
+    for handle in active_handles {
+        let key = handle.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if let Some(Some((idx, canonical))) =
+            people_idx.by_channel_handle.get(&(conv.channel, key))
+        {
+            active_accounts.entry(*idx).or_insert(canonical.as_str());
+        }
+    }
+
+    let mut active_indices: Vec<usize> = active_accounts.keys().copied().collect();
+    active_indices.sort_unstable();
+    active_indices.truncate(MAX_PEOPLE_REFS);
+
+    let mut matched_indices: Vec<usize> = Vec::with_capacity(MAX_PEOPLE_REFS);
+    for idx in active_indices {
+        let _ = db.touch_person_seen(&people_idx.people[idx].dto.id);
+        matched_indices.push(idx);
+    }
+
+    if allow_cross_chat_memory && matched_indices.len() < MAX_PEOPLE_REFS {
+        let remaining = MAX_PEOPLE_REFS - matched_indices.len();
+        let mut speaker_aliases: HashSet<&str> = HashSet::new();
+        let speaker_owned: Vec<String> = speaker_names.into_iter().map(normalized_name).collect();
+        for s in &speaker_owned {
+            if !s.is_empty() {
+                speaker_aliases.insert(s.as_str());
+            }
+        }
+        for &idx in active_accounts.keys() {
+            for alias in &people_idx.people[idx].aliases_lower {
+                speaker_aliases.insert(alias.as_str());
+            }
+        }
+        let participant_owned: Vec<String> = conv
+            .participants
+            .iter()
+            .map(|name| normalized_name(name))
+            .collect();
+        let participant_names: HashSet<&str> =
+            participant_owned.iter().map(String::as_str).collect();
+
+        // Only inspect aliases whose first char actually occurs in `recent_lower`.
+        let mut seen_chars: HashSet<char> = HashSet::new();
+        let mut candidate_people: Vec<usize> = Vec::new();
+        for ch in recent_lower.chars() {
+            if !seen_chars.insert(ch) {
+                continue;
+            }
+            if let Some(bucket) = people_idx.discoverable_by_first_char.get(&ch) {
+                for (alias, idx) in bucket {
+                    if !active_accounts.contains_key(idx)
+                        && !speaker_aliases.contains(alias.as_str())
+                        && !participant_names.contains(alias.as_str())
+                        && recent_lower.contains(alias.as_str())
+                    {
+                        candidate_people.push(*idx);
+                    }
+                }
+            }
+        }
+        candidate_people.sort_unstable();
+        candidate_people.dedup();
+        candidate_people.truncate(remaining);
+        matched_indices.extend(candidate_people);
+    }
+
+    // 2. Resolve relevant Group Lore via direct flat-array posting accumulation (zero sort/re-scan).
+    let n_lore = lore_idx.items.len();
+    let mut lore_overlap = vec![0u16; n_lore];
+    let mut lore_touched: Vec<usize> = Vec::new();
+    let mut lore_seen = vec![false; n_lore];
+    let mut mark_lore = |idx: usize| {
+        if !lore_seen[idx] {
+            lore_seen[idx] = true;
+            lore_touched.push(idx);
+        }
+    };
+    if scope.is_group {
+        if let Some(own) = lore_idx.by_conv.get(&scope.conversation_id) {
+            for &idx in own {
+                mark_lore(idx);
+            }
+        }
+        if let Some(legacy_title) = scope.legacy_title.as_deref()
+            && let Some(own) = lore_idx
+                .legacy_by_group
+                .get(&(scope.channel, legacy_title.to_string()))
+        {
+            for &idx in own {
+                mark_lore(idx);
+            }
+        }
     }
     if allow_cross_chat_memory {
-        let remaining = MAX_PEOPLE_REFS - matched_people.len();
-        matched_people.extend(
-            all_people
-                .iter()
-                .filter(|person| !recall.is_active(person))
-                .filter(|person| {
-                    person_aliases(person).map(normalized_name).any(|alias| {
-                        alias.chars().count() >= 2
-                            && recent_lower.contains(&alias)
-                            && recall.discoverable_alias(person, &alias)
-                    })
-                })
-                .take(remaining)
-                .cloned(),
+        let mut seen_chars: HashSet<char> = HashSet::new();
+        for ch in recent_lower.chars() {
+            if seen_chars.insert(ch)
+                && let Some(rows) = lore_idx.phrase_by_first_char.get(&ch)
+            {
+                for &idx in rows {
+                    mark_lore(idx);
+                }
+            }
+        }
+        query_tokens.accumulate_scores(
+            &lore_idx.trigrams,
+            &lore_idx.bigrams,
+            |idx| &lore_idx.items[idx].search_text_lower,
+            &mut lore_overlap,
+            &mut mark_lore,
         );
+    } else {
+        for &idx in &lore_touched {
+            lore_overlap[idx] = query_tokens.score_lower(&lore_idx.items[idx].search_text_lower) as u16;
+        }
     }
 
-    // 2. Resolve relevant Group Lore
-    let mut scored_lore: Vec<(usize, &GroupLoreDto)> = Vec::new();
-    for item in &all_lore {
-        let own_lore = scope.owns_lore(item);
+    let mut scored_lore: Vec<(usize, usize)> = Vec::new();
+    for idx in lore_touched {
+        let item = &lore_idx.items[idx];
+        let own_lore = scope.is_group
+            && scope.owns_lower(
+                item.dto.conversation_id.as_deref(),
+                item.dto.channel,
+                &item.group_name_lower,
+            );
         if !allow_cross_chat_memory && !own_lore {
             continue;
         }
-        let mut score = 0usize;
-        if own_lore {
-            score += 4;
-        }
-        let phrase_l = item.phrase.trim().to_lowercase();
-        if !phrase_l.is_empty() && recent_lower.contains(&phrase_l) {
+        let mut score = if own_lore { 4 } else { 0 };
+        if !item.phrase_lower.is_empty() && recent_lower.contains(item.phrase_lower.as_str()) {
             score += 10;
         } else {
-            let overlap =
-                keyword_overlap_score(&recent_lower, &format!("{} {}", item.phrase, item.meaning));
+            let overlap = lore_overlap[idx] as usize;
             if overlap >= 2 {
                 score += overlap;
             }
         }
         if score > 0 {
-            scored_lore.push((score, item));
+            scored_lore.push((score, idx));
         }
     }
-    scored_lore.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let matched_lore: Vec<GroupLoreDto> = scored_lore
-        .into_iter()
-        .take(MAX_LORE_REFS)
-        .map(|(_, item)| item.clone())
-        .collect();
+    scored_lore.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored_lore.truncate(MAX_LORE_REFS);
 
-    // 3. Resolve relevant Topic Episodes
-    let mut scored_episodes: Vec<(usize, &EpisodeDto)> = Vec::new();
-    for ep in &all_episodes {
-        let scope_hit = scope.owns_episode(ep);
+    // 3. Resolve relevant Topic Episodes via direct flat-array posting accumulation (lazy stale check).
+    let stale_cutoff = episode_stale_cutoff();
+    let n_ep = episodes_idx.items.len();
+    let mut ep_overlap = vec![0u16; n_ep];
+    let mut ep_touched: Vec<usize> = Vec::new();
+    let mut ep_seen = vec![false; n_ep];
+    let mut mark_ep = |idx: usize| {
+        if !ep_seen[idx] {
+            ep_seen[idx] = true;
+            ep_touched.push(idx);
+        }
+    };
+    if let Some(own) = episodes_idx.by_conv.get(&scope.conversation_id) {
+        for &idx in own {
+            mark_ep(idx);
+        }
+    }
+    if let Some(legacy_title) = scope.legacy_title.as_deref()
+        && let Some(own) = episodes_idx
+            .legacy_by_scope
+            .get(&(scope.channel, legacy_title.to_string()))
+    {
+        for &idx in own {
+            mark_ep(idx);
+        }
+    }
+    if allow_cross_chat_memory {
+        query_tokens.accumulate_scores(
+            &episodes_idx.trigrams,
+            &episodes_idx.bigrams,
+            |idx| &episodes_idx.items[idx].search_text_lower,
+            &mut ep_overlap,
+            &mut mark_ep,
+        );
+    } else {
+        for &idx in &ep_touched {
+            ep_overlap[idx] = query_tokens.score_lower(&episodes_idx.items[idx].search_text_lower) as u16;
+        }
+    }
+
+    let mut scored_episodes: Vec<(usize, usize, EpisodeStatus)> = Vec::new();
+    for idx in ep_touched {
+        let ep = &episodes_idx.items[idx];
+        let scope_hit = scope.owns_lower(
+            ep.dto.conversation_id.as_deref(),
+            ep.dto.channel,
+            &ep.scope_label_lower,
+        );
         if !allow_cross_chat_memory && !scope_hit {
             continue;
         }
+        let status = ep.effective_status(stale_cutoff);
+        let text_overlap = ep_overlap[idx] as usize;
         let mut score = 0usize;
-
-        let text_overlap =
-            keyword_overlap_score(&recent_lower, &format!("{} {}", ep.title, ep.summary));
-
-        if ep.status == EpisodeStatus::Open {
+        if status == EpisodeStatus::Open {
             if scope_hit {
                 score += 5;
             }
             if text_overlap >= 2 {
                 score += text_overlap * 2;
             }
-        } else if ep.status == EpisodeStatus::Stale {
-            // Stale topics remain useful context, but they must yield to active topics.
+        } else if status == EpisodeStatus::Stale {
             if scope_hit {
                 score += 3;
             }
@@ -512,44 +662,37 @@ fn retrieve_memory_context<'a>(
                 score += text_overlap;
             }
         } else if text_overlap >= 3 {
-            // Resolved topics require a strong explicit textual match.
             score += text_overlap;
         }
-
         if score > 0 {
-            scored_episodes.push((score, ep));
+            scored_episodes.push((score, idx, status));
         }
     }
-    scored_episodes.sort_by_key(|a| std::cmp::Reverse(a.0));
-    let matched_episodes: Vec<EpisodeDto> = scored_episodes
-        .into_iter()
-        .take(MAX_EPISODE_REFS)
-        .map(|(_, ep)| ep.clone())
-        .collect();
+    scored_episodes.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored_episodes.truncate(MAX_EPISODE_REFS);
 
-    if matched_people.is_empty() && matched_lore.is_empty() && matched_episodes.is_empty() {
+    if matched_indices.is_empty() && scored_lore.is_empty() && scored_episodes.is_empty() {
         return Ok(RetrievedMemory::default());
     }
 
-    // 4. Recall the person events the current text actually asks about. Only matched people
-    // are read, only their recent events are scanned, and only events that overlap the recent
-    // text survive, so an unrelated event never enters the prompt.
-    let mut events_by_person: HashMap<String, Vec<PersonMemoryDto>> = HashMap::new();
+    // 4. Recall the person events the current text actually asks about.
+    let mut events_by_person: HashMap<&str, Vec<PersonMemoryDto>> = HashMap::new();
     let mut event_budget = MAX_PERSON_EVENTS_TOTAL;
-    for person in &matched_people {
+    for &pidx in &matched_indices {
         if event_budget == 0 {
             break;
         }
-        let events = db.list_recent_person_memories(&person.id, MAX_PERSON_EVENTS_SCANNED)?;
+        let pid = people_idx.people[pidx].dto.id.as_str();
+        let events = db.list_recent_person_memories(pid, MAX_PERSON_EVENTS_SCANNED)?;
         let picked = select_relevant_person_events(
             events,
-            &recent_lower,
+            &query_tokens,
             scope,
             MAX_PERSON_EVENTS_PER_PERSON.min(event_budget),
         );
         event_budget -= picked.len();
         if !picked.is_empty() {
-            events_by_person.insert(person.id.clone(), picked);
+            events_by_person.insert(pid, picked);
         }
     }
 
@@ -557,9 +700,10 @@ fn retrieve_memory_context<'a>(
         String::from("\n\n[你的记忆参考 — 像熟人一样自然运用，不要机械复述，也不要提及“记忆库”]\n");
     let mut refs: Vec<MemoryRefDto> = Vec::new();
 
-    if !matched_people.is_empty() {
+    if !matched_indices.is_empty() {
         prompt.push_str("人物档案：\n");
-        for p in &matched_people {
+        for &pidx in &matched_indices {
+            let p = &people_idx.people[pidx].dto;
             let nick_part = p
                 .nickname
                 .as_deref()
@@ -577,12 +721,12 @@ fn retrieve_memory_context<'a>(
                     .map(|i| format!("{}({})", i.channel.as_str(), i.handle))
                     .collect();
                 format!("；跨平台账号：{}", tags.join(" / "))
-            } else if matched_people.iter().any(|other| {
-                other.id != p.id && normalized_name(&other.name) == normalized_name(&p.name)
-            }) && let Some(handle) = recall.active_accounts.get(&p.id)
+            } else if matched_indices.iter().any(|&other| {
+                other != pidx
+                    && normalized_name(&people_idx.people[other].dto.name)
+                        == normalized_name(&p.name)
+            }) && let Some(handle) = active_accounts.get(&pidx)
             {
-                // If two accounts in this batch share a name, label them using only local
-                // evidence so the digest does not confuse their recalled profiles.
                 format!("；本会话账号：{handle}")
             } else {
                 String::new()
@@ -606,7 +750,7 @@ fn retrieve_memory_context<'a>(
                 snippet,
             });
 
-            for event in events_by_person.get(&p.id).into_iter().flatten() {
+            for event in events_by_person.get(p.id.as_str()).into_iter().flatten() {
                 prompt.push_str(&format!(
                     "    · {}：{}\n",
                     event.event_date, event.event_text
@@ -621,9 +765,10 @@ fn retrieve_memory_context<'a>(
         }
     }
 
-    if !matched_lore.is_empty() {
+    if !scored_lore.is_empty() {
         prompt.push_str("群梗与默契：\n");
-        for l in &matched_lore {
+        for &(_, lidx) in &scored_lore {
+            let l = &lore_idx.items[lidx].dto;
             prompt.push_str(&format!(
                 "- 「{}」（{}）：{}\n",
                 l.phrase, l.group_name, l.meaning
@@ -637,10 +782,11 @@ fn retrieve_memory_context<'a>(
         }
     }
 
-    if !matched_episodes.is_empty() {
+    if !scored_episodes.is_empty() {
         prompt.push_str("近期话题线索：\n");
-        for ep in &matched_episodes {
-            let status_tag = match ep.status {
+        for &(_, eidx, status) in &scored_episodes {
+            let ep = &episodes_idx.items[eidx].dto;
+            let status_tag = match status {
                 EpisodeStatus::Open => "进行中",
                 EpisodeStatus::Stale => "沉寂待确认",
                 EpisodeStatus::Resolved => "已完结",
@@ -664,16 +810,85 @@ fn retrieve_memory_context<'a>(
     })
 }
 
+/// Pre-tokenized query terms computed once per retrieval pass.
+struct QueryTokens<'a> {
+    words: Vec<&'a str>,
+    cjk_bigrams: Vec<((char, char), String)>,
+}
+
+impl<'a> QueryTokens<'a> {
+    fn new(query_lower: &'a str) -> Self {
+        let mut seen_words: HashSet<&'a str> = HashSet::new();
+        let mut words = Vec::new();
+        for word in query_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+            if word.len() >= 3 && seen_words.insert(word) {
+                words.push(word);
+            }
+        }
+        let cjk_chars: Vec<char> = query_lower.chars().filter(|&c| is_cjk(c)).collect();
+        let mut seen_bigrams: HashSet<(char, char)> = HashSet::new();
+        let mut cjk_bigrams = Vec::new();
+        for pair in cjk_chars.windows(2) {
+            let bg = (pair[0], pair[1]);
+            if !is_stop_bigram(bg) && seen_bigrams.insert(bg) {
+                let mut needle = String::with_capacity(8);
+                needle.push(bg.0);
+                needle.push(bg.1);
+                cjk_bigrams.push((bg, needle));
+            }
+        }
+        Self { words, cjk_bigrams }
+    }
+
+    fn accumulate_scores<'b>(
+        &self,
+        trigrams: &HashMap<[u8; 3], Vec<usize>>,
+        bigrams: &HashMap<(char, char), Vec<usize>>,
+        text_of: impl Fn(usize) -> &'b str,
+        scores: &mut [u16],
+        mark: &mut impl FnMut(usize),
+    ) {
+        for &word in &self.words {
+            let b = word.as_bytes();
+            if let Some(rows) = trigrams.get(&[b[0], b[1], b[2]]) {
+                for &idx in rows {
+                    if word.len() == 3 || text_of(idx).contains(word) {
+                        scores[idx] += 2;
+                        mark(idx);
+                    }
+                }
+            }
+        }
+        for (bg, _) in &self.cjk_bigrams {
+            if let Some(rows) = bigrams.get(bg) {
+                for &idx in rows {
+                    scores[idx] += 1;
+                    mark(idx);
+                }
+            }
+        }
+    }
+
+    fn score_lower(&self, cand_lower: &str) -> usize {
+        let mut score = 0usize;
+        for &word in &self.words {
+            if cand_lower.contains(word) {
+                score += 2;
+            }
+        }
+        for (_, bg) in &self.cjk_bigrams {
+            if cand_lower.contains(bg.as_str()) {
+                score += 1;
+            }
+        }
+        score
+    }
+}
+
 /// Person events that the current text actually asks about.
-///
-/// Relevance is the shared keyword overlap score, so an event must share a word or a CJK
-/// bigram with the recent conversation text to be recalled at all; recency only breaks ties
-/// and `budget` caps how many survive. Manual events and digest-written events compete on the
-/// same footing, and events scoped to another conversation stay out when cross-chat memory is
-/// off.
 fn select_relevant_person_events(
     events: Vec<PersonMemoryDto>,
-    recent_lower: &str,
+    query_tokens: &QueryTokens<'_>,
     scope: &MemoryScope,
     budget: usize,
 ) -> Vec<PersonMemoryDto> {
@@ -684,7 +899,7 @@ fn select_relevant_person_events(
         .into_iter()
         .filter(|event| scope.allows_person_event(event))
         .filter_map(|event| {
-            let score = keyword_overlap_score(recent_lower, &event.event_text);
+            let score = query_tokens.score_lower(&event.event_text.to_lowercase());
             (score > 0).then_some((score, event))
         })
         .collect();
@@ -702,64 +917,6 @@ fn select_relevant_person_events(
             .cmp(&(b.1.event_date.as_str(), b.1.created_at.as_str()))
     });
     scored.into_iter().map(|(_, event)| event).collect()
-}
-
-/// Lightweight Chinese + Latin keyword overlap scorer (zero external deps).
-fn keyword_overlap_score(query_lower: &str, candidate: &str) -> usize {
-    let cand_lower = candidate.to_lowercase();
-    let mut score = 0usize;
-
-    // Latin/digit words (>= 3 chars)
-    let mut seen_words: HashSet<&str> = HashSet::new();
-    for word in query_lower.split(|c: char| !c.is_ascii_alphanumeric()) {
-        if word.len() >= 3 && seen_words.insert(word) && cand_lower.contains(word) {
-            score += 2;
-        }
-    }
-
-    // CJK character bigrams
-    let cjk_chars: Vec<char> = query_lower.chars().filter(|&c| is_cjk(c)).collect();
-    let mut seen_bigrams: HashSet<(char, char)> = HashSet::new();
-    for pair in cjk_chars.windows(2) {
-        let bg = (pair[0], pair[1]);
-        if is_stop_bigram(bg) || !seen_bigrams.insert(bg) {
-            continue;
-        }
-        let mut needle = String::with_capacity(8);
-        needle.push(bg.0);
-        needle.push(bg.1);
-        if cand_lower.contains(&needle) {
-            score += 1;
-        }
-    }
-
-    score
-}
-
-fn is_cjk(c: char) -> bool {
-    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
-}
-
-fn is_stop_bigram(bg: (char, char)) -> bool {
-    matches!(
-        bg,
-        ('什', '么')
-            | ('怎', '么')
-            | ('今', '天')
-            | ('昨', '天')
-            | ('明', '天')
-            | ('一', '下')
-            | ('可', '以')
-            | ('不', '是')
-            | ('我', '们')
-            | ('你', '们')
-            | ('他', '们')
-            | ('已', '经')
-            | ('这', '个')
-            | ('那', '个')
-            | ('没', '有')
-            | ('觉', '得')
-    )
 }
 
 // ── Cold-path async memory digestion ─────────────────────────────────────────

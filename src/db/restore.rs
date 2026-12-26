@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 
 use rusqlite::config::DbConfig;
 use rusqlite::limits::Limit;
@@ -111,10 +110,7 @@ pub(crate) fn prepare(path: &Path) -> AppResult<Db> {
         open_read_only(path).map_err(|_| restore_failed())?
     };
 
-    Ok(Db {
-        conn: Arc::new(Mutex::new(source)),
-        prepared_restore: true,
-    })
+    Ok(Db::from_conn(source, true))
 }
 
 fn sidecar(path: &Path, suffix: &str) -> OsString {
@@ -524,10 +520,7 @@ mod tests {
                  VALUES ('detached', 'Removed', 'web', 'old', 'fixture detached lore', 't', 't', 'deleted', 1)", [],
             ).unwrap();
         }
-        let db = Db {
-            conn: Arc::new(Mutex::new(conn)),
-            prepared_restore: false,
-        };
+        let db = Db::from_conn(conn, false);
         let config = MemoryDigestConfigDto {
             timer_trigger_enabled: true,
             timer_interval_value: 13,

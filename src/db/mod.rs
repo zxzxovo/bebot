@@ -1,3 +1,4 @@
+pub(crate) mod cache;
 mod channels;
 mod conversations;
 mod memory;
@@ -14,9 +15,10 @@ pub(crate) use memory::DigestWrite;
 pub use providers::{ProviderRecord, validate_model_configs};
 
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, RwLock};
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{DateTime, Local, NaiveDate, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::{AppError, AppResult};
@@ -130,10 +132,23 @@ pub struct SystemCounts {
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    pub(crate) versions: Arc<cache::DbVersions>,
+    pub(crate) cache: cache::SharedDbCache,
     prepared_restore: bool,
 }
 
 impl Db {
+    pub(crate) fn from_conn(conn: Connection, prepared_restore: bool) -> Self {
+        let versions = Arc::new(cache::DbVersions::default());
+        versions.install_hook(&conn);
+        Self {
+            conn: Arc::new(Mutex::new(conn)),
+            versions,
+            cache: Arc::new(RwLock::new(cache::DbCache::default())),
+            prepared_restore,
+        }
+    }
+
     pub fn open(path: &Path) -> AppResult<Self> {
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
@@ -144,13 +159,14 @@ impl Db {
 
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", -16000)?;
+        let _ = conn.pragma_update(None, "mmap_size", 67_108_864i64);
 
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-            prepared_restore: false,
-        };
+        let db = Self::from_conn(conn, false);
         db.run_migrations()?;
         db.seed_defaults()?;
         db.seed_soul_and_tools()?;
@@ -161,10 +177,8 @@ impl Db {
     pub fn open_in_memory() -> AppResult<Self> {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let db = Self {
-            conn: Arc::new(Mutex::new(conn)),
-            prepared_restore: false,
-        };
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        let db = Self::from_conn(conn, false);
         db.run_migrations()?;
         db.seed_defaults()?;
         db.seed_soul_and_tools()?;
@@ -210,6 +224,7 @@ impl Db {
                     tracing::info!(version, name, "applied sqlite migration");
                 }
             }
+            self.versions.bump_all();
             Ok(())
         })
     }
@@ -291,26 +306,44 @@ impl Db {
     // ── Settings & Auth ──────────────────────────────────────────────────────
 
     pub fn get_setting(&self, key: &str) -> AppResult<Option<String>> {
-        self.with_conn(|conn| {
-            let val = conn
-                .query_row(
-                    "SELECT value FROM settings WHERE key = ?1",
-                    params![key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            Ok(val)
-        })
+        let ver = self.versions.settings.load(Ordering::Acquire);
+        if let Ok(guard) = self.cache.read()
+            && guard.settings.0 == ver
+            && let Some(map) = &guard.settings.1
+        {
+            return Ok(map.get(key).cloned());
+        }
+
+        let (loaded_ver, map) = self.with_conn(|conn| {
+            let v = self.versions.settings.load(Ordering::Acquire);
+            let mut stmt = conn.prepare_cached("SELECT key, value FROM settings")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut map = std::collections::HashMap::new();
+            for row in rows {
+                let (k, val) = row?;
+                map.insert(k, val);
+            }
+            Ok((v, map))
+        })?;
+        let out = map.get(key).cloned();
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.settings.load(Ordering::Acquire) == loaded_ver
+        {
+            guard.settings = (loaded_ver, Some(map));
+        }
+        Ok(out)
     }
 
     pub fn set_setting(&self, key: &str, value: &str) -> AppResult<()> {
         let now = now_iso();
         self.with_conn(|conn| {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
-                params![key, value, now],
             )?;
+            stmt.execute(params![key, value, now])?;
             Ok(())
         })
     }
@@ -318,33 +351,63 @@ impl Db {
     pub fn create_session(&self, token: &str, expires_at: &str) -> AppResult<()> {
         let now = now_iso();
         self.with_conn(|conn| {
-            conn.execute(
+            let mut stmt = conn.prepare_cached(
                 "INSERT INTO sessions (token, created_at, expires_at) VALUES (?1, ?2, ?3)",
-                params![token, now, expires_at],
             )?;
+            stmt.execute(params![token, now, expires_at])?;
             Ok(())
         })
     }
 
     pub fn validate_session(&self, token: &str) -> AppResult<bool> {
-        let now = now_iso();
-        self.with_conn(|conn| {
-            let expires: Option<String> = conn
-                .query_row(
-                    "SELECT expires_at FROM sessions WHERE token = ?1",
-                    params![token],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            match expires {
-                Some(exp) if exp > now => Ok(true),
+        let ver = self.versions.sessions.load(Ordering::Acquire);
+        if let Ok(guard) = self.cache.read()
+            && guard.sessions.0 == ver
+            && let Some(map) = &guard.sessions.1
+        {
+            return match map.get(token) {
+                Some((raw, parsed)) if session_entry_valid(raw, *parsed) => Ok(true),
+                None => Ok(false),
                 Some(_) => {
-                    let _ = conn.execute("DELETE FROM sessions WHERE token = ?1", params![token]);
+                    drop(guard);
+                    let _ = self.delete_session(token);
                     Ok(false)
                 }
-                None => Ok(false),
+            };
+        }
+
+        let (loaded_ver, map) = self.with_conn(|conn| {
+            let v = self.versions.sessions.load(Ordering::Acquire);
+            let mut stmt = conn.prepare_cached("SELECT token, expires_at FROM sessions")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut map = std::collections::HashMap::new();
+            for row in rows {
+                let (k, exp) = row?;
+                let parsed = DateTime::parse_from_rfc3339(&exp)
+                    .ok()
+                    .map(|dt| dt.with_timezone(&Utc));
+                map.insert(k, (exp, parsed));
             }
-        })
+            Ok((v, map))
+        })?;
+        let status = map
+            .get(token)
+            .map(|(raw, parsed)| session_entry_valid(raw, *parsed));
+        if let Ok(mut guard) = self.cache.write()
+            && self.versions.sessions.load(Ordering::Acquire) == loaded_ver
+        {
+            guard.sessions = (loaded_ver, Some(map));
+        }
+        match status {
+            Some(true) => Ok(true),
+            Some(false) => {
+                let _ = self.delete_session(token);
+                Ok(false)
+            }
+            None => Ok(false),
+        }
     }
 
     pub fn delete_session(&self, token: &str) -> AppResult<()> {
@@ -393,21 +456,31 @@ impl Db {
     }
 }
 
+fn session_entry_valid(raw: &str, parsed: Option<DateTime<Utc>>) -> bool {
+    match parsed {
+        Some(dt) => dt > Utc::now(),
+        None => raw > now_iso().as_str(),
+    }
+}
+
 pub fn now_iso() -> String {
     Utc::now().to_rfc3339()
 }
 
-pub fn format_display_time(iso: &str) -> String {
+pub fn format_display_time_with_today(iso: &str, today: NaiveDate) -> String {
     let Ok(parsed) = DateTime::parse_from_rfc3339(iso) else {
         return iso.to_string();
     };
     let local = parsed.with_timezone(&Local);
-    let today = Local::now().date_naive();
     if local.date_naive() == today {
         local.format("%H:%M").to_string()
     } else {
         local.format("%m/%d %H:%M").to_string()
     }
+}
+
+pub fn format_display_time(iso: &str) -> String {
+    format_display_time_with_today(iso, Local::now().date_naive())
 }
 
 /// Test-only measurement hooks for the query-shape benchmarks (P2-07 / P2-08). Every item here
@@ -740,7 +813,7 @@ mod tests {
                 ('private', 'shared', 'qq', 'x', 'fixture', 't', 't', 'dm'),
                 ('valid', 'shared', 'qq', 'y', 'fixture', 't', 't', 'group');",
         ).unwrap();
-        let db = Db { conn: Arc::new(Mutex::new(conn)), prepared_restore: false };
+        let db = Db::from_conn(conn, false);
         for (version, table, column) in [(18, "messages", "delivered_at"), (19, "group_lore", "private_source")] {
             db.with_conn(|conn| {
                 conn.execute_batch(&format!(

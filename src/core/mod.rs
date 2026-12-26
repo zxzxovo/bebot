@@ -99,6 +99,25 @@ pub(crate) fn resolve_conversation_mentions(
         return Ok(ConversationMentions::default());
     }
 
+    use std::sync::atomic::Ordering;
+    let m_ver = db.versions.messages.load(Ordering::Acquire);
+    let p_ver = db.versions.people.load(Ordering::Acquire);
+    let extra_key = extra_sender
+        .filter(|(_, h)| !h.trim().is_empty())
+        .map(|(n, h)| (n.to_string(), h.to_string()));
+    let cache_key = (conv.id.clone(), extra_key);
+    if let Ok(guard) = db.cache.read()
+        && guard.mentions.0 == m_ver
+        && guard.mentions.1 == p_ver
+        && let Some(hit) = guard.mentions.2.get(&cache_key)
+    {
+        return Ok(ConversationMentions {
+            prompt_labels: hit.prompt_labels.clone(),
+            outbound_candidates: hit.outbound_candidates.clone(),
+        });
+    }
+    let cached_senders = db.cached_conversation_sender_identities(&conv.id)?;
+
     struct Participant {
         owner_key: String,
         handle: String,
@@ -106,36 +125,35 @@ pub(crate) fn resolve_conversation_mentions(
         aliases: Vec<String>,
     }
 
-    let mut raw_pairs: Vec<(String, String)> = Vec::new();
-    if let Some((name, handle)) = extra_sender
-        && !handle.trim().is_empty()
-    {
-        raw_pairs.push((name.to_string(), handle.to_string()));
-    }
-    raw_pairs.extend(db.list_recent_conversation_sender_identities(&conv.id)?);
+    let people_idx = db.people_index()?;
 
-    let mut person_cache: HashMap<String, Option<crate::types::PersonDto>> = HashMap::new();
     let mut participants: Vec<Participant> = Vec::new();
     let mut owner_index: HashMap<String, usize> = HashMap::new();
 
-    for (sender_name, raw_handle) in raw_pairs {
-        let handle = raw_handle.trim().to_string();
+    let extra_iter = extra_sender
+        .into_iter()
+        .filter(|(_, h)| !h.trim().is_empty())
+        .map(|(n, h)| (n, h));
+    let all_pairs = extra_iter.chain(
+        cached_senders
+            .iter()
+            .map(|(n, h)| (n.as_str(), h.as_str())),
+    );
+
+    for (sender_name, raw_handle) in all_pairs {
+        let handle = raw_handle.trim();
         if handle.is_empty() {
             continue;
         }
-        let handle_key = normalize_handle_key(conv.channel, &handle);
+        let handle_key = normalize_handle_key(conv.channel, handle);
         if handle_key.is_empty() {
             continue;
         }
-        let person = if let Some(cached) = person_cache.get(&handle_key) {
-            cached.clone()
-        } else {
-            let found = db.find_person_by_identity(conv.channel, &handle)?;
-            person_cache.insert(handle_key.clone(), found.clone());
-            found
-        };
+        let person = people_idx
+            .find_unique_by_identity(conv.channel, handle)
+            .map_err(|msg| AppError::BadRequest(msg.into()))?;
 
-        let owner_key = match &person {
+        let owner_key = match person {
             Some(p) => format!("p:{}", p.id),
             None => format!("h:{handle_key}"),
         };
@@ -147,7 +165,7 @@ pub(crate) fn resolve_conversation_mentions(
             owner_index.insert(owner_key.clone(), idx);
             participants.push(Participant {
                 owner_key,
-                handle: handle.clone(),
+                handle: handle.to_string(),
                 preferred_labels: Vec::new(),
                 aliases: Vec::new(),
             });
@@ -163,7 +181,7 @@ pub(crate) fn resolve_conversation_mentions(
             }
         };
 
-        if let Some(p) = &person {
+        if let Some(p) = person {
             push_unique(&mut entry.preferred_labels, clean_mention_alias(&p.name));
             push_unique(&mut entry.aliases, clean_mention_alias(&p.name));
             if let Some(nick) = p.nickname.as_deref() {
@@ -182,13 +200,13 @@ pub(crate) fn resolve_conversation_mentions(
             }
         }
 
-        push_unique(&mut entry.preferred_labels, clean_mention_alias(&sender_name));
-        push_unique(&mut entry.aliases, clean_mention_alias(&sender_name));
+        push_unique(&mut entry.preferred_labels, clean_mention_alias(sender_name));
+        push_unique(&mut entry.aliases, clean_mention_alias(sender_name));
 
         match conv.channel {
             ChannelKind::Telegram => {
                 if handle.starts_with('@')
-                    && let Some(username) = clean_mention_alias(&handle)
+                    && let Some(username) = clean_mention_alias(handle)
                 {
                     push_unique(&mut entry.preferred_labels, Some(username.clone()));
                     push_unique(&mut entry.aliases, Some(username));
@@ -196,13 +214,13 @@ pub(crate) fn resolve_conversation_mentions(
             }
             ChannelKind::Qq => {
                 if handle.chars().all(|c| c.is_ascii_digit()) {
-                    push_unique(&mut entry.aliases, Some(handle.clone()));
+                    push_unique(&mut entry.aliases, Some(handle.to_string()));
                 }
             }
             ChannelKind::Web => {}
         }
 
-        if let Some(p) = &person
+        if let Some(p) = person
             && let Some(nick) = p.nickname.as_deref()
         {
             push_unique(&mut entry.preferred_labels, clean_mention_alias(nick));
@@ -247,6 +265,24 @@ pub(crate) fn resolve_conversation_mentions(
                 });
             }
         }
+    }
+
+    if let Ok(mut guard) = db.cache.write()
+        && db.versions.messages.load(Ordering::Acquire) == m_ver
+        && db.versions.people.load(Ordering::Acquire) == p_ver
+    {
+        if guard.mentions.0 != m_ver || guard.mentions.1 != p_ver {
+            guard.mentions.2.clear();
+            guard.mentions.0 = m_ver;
+            guard.mentions.1 = p_ver;
+        }
+        guard.mentions.2.insert(
+            cache_key,
+            Arc::new(crate::db::cache::CachedMentionsData {
+                prompt_labels: prompt_labels.clone(),
+                outbound_candidates: outbound_candidates.clone(),
+            }),
+        );
     }
 
     Ok(ConversationMentions {
