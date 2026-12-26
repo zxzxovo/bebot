@@ -1622,7 +1622,8 @@ mod tests {
             };
             let digest = async {
                 let t = std::time::Instant::now();
-                (t.elapsed().as_secs_f64() * 1e3, brain.digest().backfill_range(&web_conv_id, "2026-01-01T00:00:00+00:00", None).await.err().map(|e| e.to_string()))
+                let res = brain.digest().backfill_range(&web_conv_id, "2026-01-01T00:00:00+00:00", None).await;
+                (t.elapsed().as_secs_f64() * 1e3, res.err().map(|e| e.to_string()))
             };
             let config_reads = async {
                 let t = std::time::Instant::now();
