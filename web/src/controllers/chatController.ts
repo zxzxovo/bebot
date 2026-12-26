@@ -208,8 +208,8 @@ export function useChatController(
     if (!authStatus?.authenticated || activeSection !== 'chat') return
     const convId = selectedConversationId
     let inFlight = false
-    const timer = window.setInterval(() => {
-      if (inFlight) return
+    const runPoll = () => {
+      if (inFlight || document.hidden) return
       inFlight = true
       const seq = pollSeqRef.current
       const known = conversationsRef.current
@@ -231,10 +231,16 @@ export function useChatController(
           inFlight = false
         }
       })()
-    }, 5000)
+    }
+    const onVisibilityChange = () => {
+      if (!document.hidden) runPoll()
+    }
+    const timer = window.setInterval(runPoll, 5000)
+    document.addEventListener('visibilitychange', onVisibilityChange)
     return () => {
       pollSeqRef.current += 1
       window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
     }
   }, [
     authStatus?.authenticated,

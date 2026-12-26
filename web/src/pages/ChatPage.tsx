@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -797,20 +798,23 @@ export function ChatPage({
     }
   }
 
-  const openContextMenu = (
-    e: ReactMouseEvent,
-    type: ContextMenuState['type'],
-    message: ChatMessageDto
-  ) => {
-    e.preventDefault()
-    e.stopPropagation()
-    setContextMenu({
-      type,
-      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 190)),
-      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 120)),
-      message,
-    })
-  }
+  const openContextMenu = useCallback(
+    (
+      e: ReactMouseEvent,
+      type: ContextMenuState['type'],
+      message: ChatMessageDto
+    ) => {
+      e.preventDefault()
+      e.stopPropagation()
+      setContextMenu({
+        type,
+        x: Math.max(8, Math.min(e.clientX, window.innerWidth - 190)),
+        y: Math.max(8, Math.min(e.clientY, window.innerHeight - 120)),
+        message,
+      })
+    },
+    []
+  )
 
   const handleMentionFromMenu = (message: ChatMessageDto) => {
     setContextMenu(null)

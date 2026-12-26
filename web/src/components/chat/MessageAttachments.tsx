@@ -1,3 +1,4 @@
+import { memo } from 'react'
 import { MessageImage } from '@/components/chat/MessageBody'
 import type { AttachmentDto } from '@/types/domain'
 
@@ -5,7 +6,7 @@ interface MessageAttachmentsProps {
   attachments?: AttachmentDto[]
 }
 
-export function MessageAttachments({
+export const MessageAttachments = memo(function MessageAttachments({
   attachments,
 }: MessageAttachmentsProps) {
   if (!attachments || attachments.length === 0) return null
@@ -16,4 +17,4 @@ export function MessageAttachments({
       ))}
     </div>
   )
-}
+})

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import {
   BookOpen,
   ChevronDown,
@@ -29,7 +29,7 @@ const MEMORY_KIND_LABEL: Record<string, string> = {
   episode: '近期话题',
 }
 
-export function MessageContextDisclosure({
+export const MessageContextDisclosure = memo(function MessageContextDisclosure({
   memoryRefs = [],
   toolCalls = [],
   align = 'left',
@@ -164,4 +164,4 @@ export function MessageContextDisclosure({
       </CollapsibleContent>
     </Collapsible>
   )
-}
+})

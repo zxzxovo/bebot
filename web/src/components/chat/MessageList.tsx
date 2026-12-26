@@ -1,4 +1,4 @@
-import type { MouseEvent as ReactMouseEvent, RefObject } from 'react'
+import { memo, type MouseEvent as ReactMouseEvent, type RefObject } from 'react'
 import {
   Check,
   LoaderCircle,
@@ -47,29 +47,31 @@ export interface MessageListProps {
 }
 
 interface MessageRowProps {
-  conversation: MessageListProps['conversation']
+  channel: ConversationDto['channel']
+  isGroup: boolean
   message: ChatMessageDto
   botName: string
   onContextMenu: MessageListProps['onContextMenu']
   onOpenMemoryTab?: MessageListProps['onOpenMemoryTab']
 }
 
-function MessageRow({
-  conversation,
+const MessageRow = memo(function MessageRow({
+  channel,
+  isGroup,
   message,
   botName,
   onContextMenu,
   onOpenMemoryTab,
 }: MessageRowProps) {
   const isAssistant = message.senderRole === 'assistant'
-  const isPlatformChat = conversation.channel !== 'web'
+  const isPlatformChat = channel !== 'web'
   // Web chat: user on right, BeBot on left.
   // Platform chat (Telegram / QQ): BeBot is "us" on right, external peers on left.
   const isRightSide = isPlatformChat ? isAssistant : !isAssistant
-  const canMentionAvatar = !!(conversation.isGroup && !isAssistant)
+  const canMentionAvatar = !!(isGroup && !isAssistant)
   // Only platform conversations track delivery; a `sent` reply shows nothing.
   const deliveryBadge = isAssistant
-    ? deliveryBadgeFor(message.deliveryStatus, conversation.channel)
+    ? deliveryBadgeFor(message.deliveryStatus, channel)
     : null
 
   return (
@@ -186,7 +188,7 @@ function MessageRow({
       </div>
     </article>
   )
-}
+})
 
 interface StreamingMessageProps {
   botName: string
@@ -424,7 +426,8 @@ export function MessageList({
         messages.map((message) => (
           <MessageRow
             key={message.id}
-            conversation={conversation}
+            channel={conversation.channel}
+            isGroup={conversation.isGroup}
             message={message}
             botName={botName}
             onContextMenu={onContextMenu}
