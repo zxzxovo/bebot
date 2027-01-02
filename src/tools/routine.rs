@@ -41,7 +41,8 @@ impl Tool for CreateRoutineTool {
                 "name": {"type": "string", "description": "简短的任务名称，如「喝水提醒」「每日 AI 简报」"},
                 "schedule_kind": {"type": "string", "enum": ["once", "daily", "weekly", "interval"], "description": "触发类型：once（单次）、daily（每天）、weekly（每周）、interval（固定间隔分钟）"},
                 "schedule_spec": {"type": "string", "description": "时间规格：once 用 'YYYY-MM-DD HH:MM' 或相对时间 '+15m'/' +2h'；daily 用 'HH:MM'；weekly 用 'MON,WED,FRI@09:00'；interval 用分钟整数如 '60'"},
-                "prompt": {"type": "string", "description": "到点后 BeBot 需要执行或发送的内容说明"}
+                "prompt": {"type": "string", "description": "到点后 BeBot 需要执行或发送的内容说明"},
+                "history_yesterday": {"type": "boolean", "description": "若任务基于本会话昨日全天聊天（如每日群聊总结、昨日漫画），设为 true，运行时自动准备昨日素材；普通提醒不填"}
             },
             "required": ["name", "schedule_kind", "schedule_spec", "prompt"]
         })
@@ -60,19 +61,27 @@ impl Tool for CreateRoutineTool {
         };
         let schedule_spec = req_str(&input, "schedule_spec", "缺少时间规格 schedule_spec")?;
         let prompt = req_str(&input, "prompt", "缺少执行说明 prompt")?;
+        let history_yesterday = match input.get("history_yesterday") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(enabled)) => *enabled,
+            _ => return Err(AppError::BadRequest("昨日上下文开关须为布尔值".into())),
+        };
+        if input.get("history_sources").is_some() || input.get("conversation_id").is_some() {
+            return Err(AppError::BadRequest("仅能为当前会话设置任务和历史来源".into()));
+        }
         let dto = self.db.create_routine(&UpsertRoutineRequest {
             name: name.into(),
             conversation_id: ctx.conversation_id.clone(),
             schedule_kind,
             schedule_spec: schedule_spec.into(),
-            prompt: prompt.into(),
+            prompt: prompt.into(), history_yesterday, history_sources: Vec::new(),
             enabled: Some(true),
         })?.to_dto();
 
         Ok(ToolOutput {
             content_for_llm: json!({
                 "ok": true, "id": dto.id, "name": dto.name, "schedule": dto.schedule_label,
-                "next_run_at": dto.next_run_at, "conversation": dto.conversation_title,
+                "next_run_at": dto.next_run_at, "conversation": dto.conversation_title, "history_yesterday": dto.history_yesterday,
             }),
             summary: format!("创建定时任务「{}」", truncate_chars(&dto.name, 28)),
             result_snippet: format!("{} · 下次 {}", dto.schedule_label, dto.next_run_at.as_deref().unwrap_or("待定")),
@@ -107,7 +116,7 @@ impl Tool for ListRoutinesTool {
             let dto = r.to_dto();
             json!({
                 "id": dto.id, "name": dto.name, "schedule": dto.schedule_label,
-                "enabled": dto.enabled, "next_run_at": dto.next_run_at, "prompt": dto.prompt,
+                "enabled": dto.enabled, "next_run_at": dto.next_run_at, "prompt": dto.prompt, "history_yesterday": dto.history_yesterday,
             })
         }).collect();
         Ok(ToolOutput {

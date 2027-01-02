@@ -175,7 +175,25 @@ pub async fn execute_and_deliver_routine(
     {
         return Err(crate::error::AppError::BadRequest("定时任务领取已失效，未开始执行".to_string()));
     }
-    let (mut msg, media_paths) = match brain.run_routine(routine).await {
+    // A delayed scheduler still owns its original local calendar day. A manual run
+    // previews yesterday relative to now, never relative to the next scheduled date.
+    let generate = async {
+        let anchor = match trigger {
+            RoutineTrigger::Manual => now,
+            RoutineTrigger::Scheduled => routine.next_run_at.as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.to_utc())
+                .ok_or_else(|| crate::error::AppError::BadRequest("无法确定定时任务的计划日期".into()))?,
+        };
+        brain.run_routine(routine, anchor).await
+    };
+    // Stop slow generations before the 15-minute claim expires; reserve time for delivery.
+    let elapsed = routine.claimed_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+        .filter(|_| trigger == RoutineTrigger::Scheduled).map_or(0, |d| (now - d.to_utc()).num_seconds().max(0));
+    let budget = Duration::from_secs((CLAIM_LEASE_SECONDS - 90 - elapsed).max(0) as u64);
+    let generated = tokio::time::timeout(budget, generate).await.unwrap_or_else(|_| {
+        Err(crate::error::AppError::Upstream("定时任务生成超时，未发送；请缩小历史范围或稍后试跑".into()))
+    });
+    let (mut msg, media_paths) = match generated {
         Ok(produced) => produced,
         Err(err) => {
             record_run_result(db, routine, trigger, now, RoutineRunResult::Error, Some(&err.to_string()));
@@ -364,6 +382,7 @@ mod tests {
             schedule_kind: kind,
             schedule_spec: spec.to_string(),
             prompt: prompt.to_string(),
+            history_yesterday: false, history_sources: Vec::new(),
             enabled: Some(true),
         }
     }

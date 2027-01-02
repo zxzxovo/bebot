@@ -386,6 +386,9 @@ mod tests {
                  VALUES ('detached', 'Removed', 'web', 'old', 'fixture detached lore', 't', 't', 'deleted', 1)", [],
             ).unwrap();
         }
+        if version >= 20 {
+            conn.execute("UPDATE routines SET history_yesterday = 1, history_sources_json = ?1", [r#"["group"]"#]).unwrap();
+        }
         let db = Db::from_conn(conn, false);
         db.update_memory_digest_config(&MemoryDigestConfigDto { timer_trigger_enabled: true, timer_interval_value: 13, ..Default::default() }).unwrap();
         db.set_setting("memory_digest_last_timer_at", "fixture timer history").unwrap();
@@ -403,7 +406,7 @@ mod tests {
         auth::setup_admin_password(&target, "target-test-password").unwrap();
         let target_hash = target.get_setting("admin_password_hash").unwrap();
         let source_hash = auth::hash_password("source-test-password").unwrap();
-        for version in 17..=19 {
+        for version in OLDEST_VERSION..=MIGRATIONS.last().unwrap().0 {
             let dir = WorkDir::new();
             let (original, path) = snapshot(&dir, version);
             original.set_setting("admin_password_hash", &source_hash).unwrap();
@@ -411,7 +414,7 @@ mod tests {
             let prepared = prepare(&path).unwrap_or_else(|e| panic!("v{version}: {e}"));
             original.with_conn(|c| { assert_eq!(c.query_row("SELECT MAX(version) FROM _migrations", [], |r| r.get::<_, i64>(0))?, version); Ok(()) }).unwrap();
             prepared.with_conn(|c| {
-                assert_eq!(c.query_row("SELECT MAX(version) FROM _migrations", [], |r| r.get::<_, i64>(0))?, 19);
+                assert_eq!(c.query_row("SELECT MAX(version) FROM _migrations", [], |r| r.get::<_, i64>(0))?, MIGRATIONS.last().unwrap().0);
                 assert!(c.execute("DELETE FROM settings", []).is_err());
                 Ok(())
             }).unwrap();
@@ -430,6 +433,8 @@ mod tests {
             assert!(!cfg.timer_trigger_enabled && cfg.message_trigger_enabled && cfg.timer_interval_value == 13);
             assert_eq!(target.get_memory_digest_last_timer_at().unwrap().as_deref(), Some("fixture timer history"));
             let r = target.get_routine("routine").unwrap().unwrap();
+            assert_eq!(r.history_yesterday, version >= 20);
+            assert_eq!(r.history_sources, if version >= 20 { vec!["group"] } else { vec![] });
             assert!(!r.enabled && r.claim_token.is_none() && r.claimed_at.is_none() && r.next_run_at.is_none());
             assert_eq!((r.last_status.as_str(), r.last_run_at.as_deref()), ("unknown", Some("before")));
             assert!(target.claim_due_routines(chrono::Utc::now(), chrono::Duration::minutes(5), &[], 8).unwrap().is_empty());
@@ -453,7 +458,7 @@ mod tests {
                     assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, 1, "{sql}");
                 }
                 assert_eq!(c.query_row("SELECT delivered_at FROM messages", [], |r| r.get::<_, Option<String>>(0))?.as_deref(), (version >= 18).then_some("fixture receipt"));
-                if version == 19 {
+                if version >= 19 {
                     assert!(c.query_row("SELECT private_source FROM group_lore WHERE id = 'detached'", [], |r| r.get::<_, bool>(0))?);
                 }
                 Ok(())
@@ -514,7 +519,7 @@ mod tests {
     #[test]
     fn accepts_lf_and_crlf_catalogs_but_not_a_changed_trigger() {
         for eol in ["\n", "\r\n"] {
-            for version in 17..=19 {
+            for version in OLDEST_VERSION..=MIGRATIONS.last().unwrap().0 {
                 let dir = WorkDir::new();
                 let (_, path) = snapshot_with_eol(&dir, version, Some(eol));
                 let conn = Connection::open(&path).unwrap();
@@ -535,7 +540,7 @@ mod tests {
 
     #[test]
     fn prepares_checkpointed_wal_file_with_stale_shm() {
-        for version in [17, 19] {
+        for version in [OLDEST_VERSION, 19, MIGRATIONS.last().unwrap().0] {
             let dir = WorkDir::new();
             let (_original, path) = snapshot(&dir, version);
             let conn = Connection::open(&path).unwrap();
@@ -547,7 +552,7 @@ mod tests {
             fs::File::create(&wal).unwrap();
             let prepared = prepare(&path).unwrap();
             assert_eq!(prepared.get_setting("fixture_setting").unwrap().as_deref(), Some("source"));
-            if version == 19 {
+            if version == MIGRATIONS.last().unwrap().0 {
                 assert_eq!(fs::read(&shm).unwrap(), b"leftover shared memory");
                 assert_eq!(fs::metadata(&wal).unwrap().len(), 0);
             } else {

@@ -2,4 +2,4 @@
 import type { ChannelKind } from "./ChannelKind";
 import type { RoutineScheduleKind } from "./RoutineScheduleKind";
 
-export type RoutineDto = { id: string, name: string, conversationId: string, conversationTitle: string, channel: ChannelKind, scheduleKind: RoutineScheduleKind, scheduleSpec: string, scheduleLabel: string, prompt: string, enabled: boolean, lastRunAt: string | null, nextRunAt: string | null, lastStatus: string, lastError: string | null, };
+export type RoutineDto = { id: string, name: string, conversationId: string, conversationTitle: string, channel: ChannelKind, scheduleKind: RoutineScheduleKind, scheduleSpec: string, scheduleLabel: string, prompt: string, enabled: boolean, historyYesterday: boolean, historySources: Array<string>, lastRunAt: string | null, nextRunAt: string | null, lastStatus: string, lastError: string | null, };

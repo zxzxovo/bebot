@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDateTime, NaiveTime, TimeZone, Utc, Weekday};
@@ -58,7 +58,9 @@ pub const TOOL_WEB_FETCH: &str = "web_fetch";
 pub const TOOL_GENERATE_IMAGE: &str = "generate_image";
 pub const TOOL_MEMORY_OPS: &str = "memory_ops";
 pub const TOOL_ROUTINE_OPS: &str = "routine_ops";
-pub const BUILTIN_TOOL_KEYS: &[&str] = &[TOOL_WEB_SEARCH, TOOL_WEB_FETCH, TOOL_GENERATE_IMAGE, TOOL_MEMORY_OPS, TOOL_ROUTINE_OPS];
+pub const TOOL_CHAT_HISTORY: &str = "chat_history";
+pub const BUILTIN_TOOL_KEYS: &[&str] = &[TOOL_WEB_SEARCH, TOOL_WEB_FETCH, TOOL_GENERATE_IMAGE, TOOL_MEMORY_OPS, TOOL_ROUTINE_OPS, TOOL_CHAT_HISTORY];
+pub const MAX_HISTORY_SOURCES: usize = 10;
 
 const CHAT_POLICY_COALESCE_COLS: &str = "cp.reply_mode, COALESCE(cp.cooldown_seconds, 120), \
     COALESCE(cp.daily_proactive_limit, 20), cp.quiet_hours_start, cp.quiet_hours_end, \
@@ -69,7 +71,8 @@ const CHAT_POLICY_COALESCE_COLS: &str = "cp.reply_mode, COALESCE(cp.cooldown_sec
 
 const ROUTINE_SELECT: &str = "SELECT r.id, r.name, r.conversation_id, c.title, c.channel, \
     r.schedule_kind, r.schedule_spec, r.prompt, r.enabled, r.last_run_at, r.next_run_at, \
-    r.last_status, r.last_error, r.run_version, r.claim_token, r.claimed_at \
+    r.last_status, r.last_error, r.run_version, r.claim_token, r.claimed_at, \
+    r.history_yesterday, r.history_sources_json \
     FROM routines r JOIN conversations c ON c.id = r.conversation_id";
 
 const ROUTINE_ORDER: &str = "ORDER BY r.enabled DESC, COALESCE(r.next_run_at, '9999') ASC, r.created_at DESC";
@@ -119,6 +122,7 @@ pub struct RoutineRecord {
     pub prompt: String, pub enabled: bool, pub last_run_at: Option<String>, pub next_run_at: Option<String>,
     pub last_status: String, pub last_error: Option<String>, pub run_version: i64,
     pub claim_token: Option<String>, pub claimed_at: Option<String>,
+    pub history_yesterday: bool, pub history_sources: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +142,7 @@ impl RoutineRecord {
             schedule_kind: self.schedule_kind, schedule_spec: self.schedule_spec.clone(),
             schedule_label: format_schedule_label(self.schedule_kind, &self.schedule_spec),
             prompt: self.prompt.clone(), enabled: self.enabled,
+            history_yesterday: self.history_yesterday, history_sources: self.history_sources.clone(),
             last_run_at: self.last_run_at.as_deref().map(format_display_time),
             next_run_at: self.next_run_at.as_deref().map(format_display_time),
             last_status: self.last_status.clone(), last_error: self.last_error.clone(),
@@ -158,6 +163,27 @@ fn validate_routine_text(req: &UpsertRoutineRequest) -> AppResult<(&str, &str)> 
     if name.is_empty() { return Err(AppError::BadRequest("任务名称不能为空".to_string())); }
     if prompt.is_empty() { return Err(AppError::BadRequest("任务执行说明不能为空".to_string())); }
     Ok((name, prompt))
+}
+
+fn validate_routine_target(conn: &Connection, req: &UpsertRoutineRequest) -> AppResult<()> {
+    let channel = query_opt(conn, "SELECT channel FROM conversations WHERE id = ?1", params![req.conversation_id], |r| r.get::<_, String>(0))?
+        .ok_or_else(|| AppError::NotFound("目标会话不存在".into()))?;
+    if req.history_sources.is_empty() { return Ok(()); }
+    if channel != "web" || !req.history_yesterday {
+        return Err(AppError::BadRequest("仅向 Web 会话预载昨日聊天时可指定来源群".into()));
+    }
+    if req.history_sources.len() > MAX_HISTORY_SOURCES {
+        return Err(AppError::BadRequest(format!("最多选择 {MAX_HISTORY_SOURCES} 个来源群")));
+    }
+    let mut seen = HashSet::new();
+    let mut group = conn.prepare("SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1 AND is_group = 1 AND channel <> 'web')")?;
+    for id in &req.history_sources {
+        if id.trim().is_empty() || !group.query_row(params![id], |r| r.get::<_, bool>(0))? {
+            return Err(AppError::BadRequest("来源群不存在或不是群聊，请重新选择".into()));
+        }
+        if !seen.insert(id) { return Err(AppError::BadRequest("来源群不能重复".into())); }
+    }
+    Ok(())
 }
 
 fn get_routine_conn(conn: &Connection, id: &str) -> AppResult<Option<RoutineRecord>> {
@@ -639,6 +665,7 @@ impl Db {
             (TOOL_WEB_FETCH, "网页浏览", "读取指定链接的正文与摘要，方便聊文章、帖子或开源项目页面。"),
             (TOOL_GENERATE_IMAGE, "图片生成", "按对话需求调用生图模型画图，并在网页与 Telegram 中直接展示。"),
             (TOOL_MEMORY_OPS, "主动记忆读写", "对话中说「记住这个」或追问往事时，立即检索或写入人物、群梗与话题记忆。"),
+            (TOOL_CHAT_HISTORY, "聊天记录回溯", "需要核对往事时，查找当前会话的聊天记录或总结一段时间的讨论。"),
             (TOOL_ROUTINE_OPS, "自然语言定时任务", "聊到「半小时后提醒我」「每天早上 9 点发资讯」「不用提醒了」时，自动创建、查询或取消当前会话的定时任务。"),
         ];
         Ok(META.iter().map(|&(name, label, description)| {
@@ -703,21 +730,24 @@ impl Db {
 
     pub fn create_routine(&self, req: &UpsertRoutineRequest) -> AppResult<RoutineRecord> {
         let (name, prompt) = validate_routine_text(req)?;
-        if self.get_conversation(&req.conversation_id)?.is_none() { return Err(AppError::NotFound("目标会话不存在".to_string())); }
         let normalized_spec = normalize_schedule_spec(req.schedule_kind, &req.schedule_spec)?;
         let enabled = req.enabled.unwrap_or(true);
         let next_run = if enabled { compute_next_run_at(req.schedule_kind, &normalized_spec, Utc::now())? } else { None };
         let (id, now) = (format!("rt-{}", Uuid::new_v4().simple()), now_iso());
         self.with_conn(|conn| {
-            conn.execute(
+            let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+            validate_routine_target(&tx, req)?;
+            tx.execute(
                 "INSERT INTO routines (id, name, conversation_id, schedule_kind, schedule_spec, prompt, enabled, \
-                 last_run_at, next_run_at, last_status, last_error, created_at, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, 'idle', NULL, ?9, ?9)",
-                params![id, name, req.conversation_id, req.schedule_kind.as_str(), normalized_spec, prompt, i64::from(enabled), next_run, now],
+                 last_run_at, next_run_at, last_status, last_error, created_at, updated_at, history_yesterday, history_sources_json) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, 'idle', NULL, ?9, ?9, ?10, ?11)",
+                params![id, name, req.conversation_id, req.schedule_kind.as_str(), normalized_spec, prompt, i64::from(enabled),
+                    next_run, now, req.history_yesterday, serde_json::to_string(&req.history_sources)?],
             )?;
-            Ok(())
-        })?;
-        self.get_routine(&id)?.ok_or_else(|| AppError::Internal("创建定时任务后读取失败".to_string()))
+            let created = get_routine_conn(&tx, &id)?.ok_or_else(|| AppError::Internal("创建定时任务后读取失败".into()))?;
+            tx.commit()?;
+            Ok(created)
+        })
     }
 
     pub fn update_routine(&self, id: &str, req: &UpsertRoutineRequest) -> AppResult<RoutineRecord> {
@@ -726,16 +756,16 @@ impl Db {
         self.with_conn(|conn| {
             let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
             let existing = get_routine_conn(&tx, id)?.ok_or_else(|| AppError::NotFound("未找到该定时任务".to_string()))?;
-            if !exists_row(&tx, "SELECT EXISTS(SELECT 1 FROM conversations WHERE id = ?1)", params![req.conversation_id])? {
-                return Err(AppError::NotFound("目标会话不存在".to_string()));
-            }
+            validate_routine_target(&tx, req)?;
             let (enabled, now) = (req.enabled.unwrap_or(existing.enabled), Utc::now());
             let next_run = if enabled { compute_next_run_at(req.schedule_kind, &normalized_spec, now)? } else { None };
             tx.execute(
                 "UPDATE routines SET name = ?1, conversation_id = ?2, schedule_kind = ?3, schedule_spec = ?4, \
                  prompt = ?5, enabled = ?6, next_run_at = ?7, updated_at = ?8, \
-                 run_version = run_version + 1, claim_token = NULL, claimed_at = NULL WHERE id = ?9",
-                params![name, req.conversation_id, req.schedule_kind.as_str(), normalized_spec, prompt, i64::from(enabled), next_run, now.to_rfc3339(), id],
+                 history_yesterday = ?9, history_sources_json = ?10, \
+                 run_version = run_version + 1, claim_token = NULL, claimed_at = NULL WHERE id = ?11",
+                params![name, req.conversation_id, req.schedule_kind.as_str(), normalized_spec, prompt, i64::from(enabled),
+                    next_run, now.to_rfc3339(), req.history_yesterday, serde_json::to_string(&req.history_sources)?, id],
             )?;
             let updated = get_routine_conn(&tx, id)?.ok_or_else(|| AppError::NotFound("未找到该定时任务".to_string()))?;
             tx.commit()?;
@@ -880,6 +910,10 @@ fn map_routine_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RoutineRecord> {
         schedule_spec: r.get(6)?, prompt: r.get(7)?, enabled: r.get::<_, i64>(8)? != 0,
         last_run_at: r.get(9)?, next_run_at: r.get(10)?, last_status: r.get(11)?, last_error: r.get(12)?,
         run_version: r.get(13)?, claim_token: r.get(14)?, claimed_at: r.get(15)?,
+        history_yesterday: r.get(16)?,
+        history_sources: serde_json::from_str(&r.get::<_, String>(17)?).map_err(|err| {
+            rusqlite::Error::FromSqlConversionFailure(17, rusqlite::types::Type::Text, Box::new(err))
+        })?,
     })
 }
 
@@ -1032,6 +1066,7 @@ mod tests {
         UpsertRoutineRequest {
             name: "喝水提醒".into(), conversation_id: conversation_id.into(),
             schedule_kind: kind, schedule_spec: spec.into(), prompt: "提醒我喝水".into(), enabled: Some(true),
+            history_yesterday: false, history_sources: Vec::new(),
         }
     }
     fn seed_due_routine(title: &str, kind: RoutineScheduleKind, spec: &str) -> (Db, String, RoutineRecord, DateTime<Utc>) {
@@ -1130,6 +1165,86 @@ mod tests {
             assert_eq!((got.as_str(), format_schedule_label(kind, &got).as_str()), (norm, label));
         }
         assert_eq!(normalize_schedule_spec(RoutineScheduleKind::Once, "+15m").unwrap().len(), 16);
+    }
+
+    #[test]
+    fn routine_history_defaults_and_tool_switch() {
+        let mut body = serde_json::json!({
+            "name": "日报", "conversationId": "web", "scheduleKind": "daily", "scheduleSpec": "08:00", "prompt": "总结"
+        });
+        let req: UpsertRoutineRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(!req.history_yesterday && req.history_sources.is_empty());
+        body["historySources"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<UpsertRoutineRequest>(body).is_err());
+
+        let db = mem_db();
+        let (tool, _) = db.list_tool_settings().unwrap().into_iter().find(|(tool, _)| tool.name == TOOL_CHAT_HISTORY).unwrap();
+        assert!(tool.enabled && tool.available);
+        assert_eq!(tool.label, "聊天记录回溯");
+        db.update_tool_setting(TOOL_CHAT_HISTORY, Some(false), None::<fn(&serde_json::Value) -> AppResult<serde_json::Value>>).unwrap();
+        db.seed_soul_and_tools().unwrap();
+        assert!(!db.get_tool_setting(TOOL_CHAT_HISTORY).unwrap().enabled);
+    }
+
+    #[test]
+    fn routine_history_round_trips_through_edit_list_and_claim() {
+        let db = mem_db();
+        let web = db.create_web_conversation(Some("日报")).unwrap();
+        let group = db.upsert_external_conversation(ChannelKind::Qq, "group:1", "讨论群", true, "成员").unwrap();
+        let mut req = routine_req(&web.id, RoutineScheduleKind::Interval, "30");
+        req.history_yesterday = true;
+        req.history_sources = vec![group.id.clone()];
+        let created = db.create_routine(&req).unwrap();
+        let dto = db.list_routines().unwrap()[0].to_dto();
+        assert!(dto.history_yesterday);
+        assert_eq!(dto.history_sources, req.history_sources);
+        req.conversation_id = group.id.clone();
+        req.history_sources.clear();
+        let updated = db.update_routine(&created.id, &req).unwrap();
+        assert!(updated.history_yesterday && updated.history_sources.is_empty());
+        req.conversation_id = web.id;
+        req.history_sources.push(group.id);
+        db.update_routine(&created.id, &req).unwrap();
+        let claimed = db.claim_due_routines(Utc::now() + Duration::minutes(31), Duration::minutes(15), &[], 1).unwrap();
+        assert!(claimed[0].history_yesterday);
+        assert_eq!(claimed[0].history_sources, req.history_sources);
+    }
+
+    #[test]
+    fn invalid_history_sources_never_create_or_modify_a_routine() {
+        let db = mem_db();
+        let web = db.create_web_conversation(Some("日报")).unwrap();
+        let dm = db.upsert_external_conversation(ChannelKind::Telegram, "123", "私聊", false, "成员").unwrap();
+        let mut req = routine_req(&web.id, RoutineScheduleKind::Daily, "08:00");
+        let created = db.create_routine(&req).unwrap();
+        let mut groups = Vec::new();
+        for i in 0..=MAX_HISTORY_SOURCES {
+            groups.push(db.upsert_external_conversation(ChannelKind::Qq, &format!("group:{i}"), "群", true, "成员").unwrap().id);
+        }
+        // Even malformed Web rows flagged as groups must not be accepted as sources.
+        exec(&db, "UPDATE conversations SET is_group = 1 WHERE id = ?1", params![web.id]);
+        let group = &groups[0];
+        for (target, preload, sources) in [
+            (&web.id, false, vec![group.clone()]), (group, true, vec![group.clone()]),
+            (&dm.id, true, vec![group.clone()]), (&web.id, true, vec![web.id.clone()]),
+            (&web.id, true, vec![group.clone(), dm.id.clone()]), (&web.id, true, vec!["missing".into()]),
+            (&web.id, true, vec![String::new()]), (&web.id, true, vec![group.clone(), group.clone()]),
+            (&web.id, true, groups.clone()),
+        ] {
+            req.conversation_id = target.clone();
+            req.history_yesterday = preload;
+            req.history_sources = sources;
+            assert!(matches!(db.create_routine(&req), Err(AppError::BadRequest(_))));
+            assert!(matches!(db.update_routine(&created.id, &req), Err(AppError::BadRequest(_))));
+        }
+        let unchanged = db.list_routines().unwrap();
+        assert_eq!(unchanged.len(), 1);
+        assert!(!unchanged[0].history_yesterday && unchanged[0].history_sources.is_empty());
+        assert_eq!(unchanged[0].run_version, created.run_version);
+        req.conversation_id = web.id;
+        req.history_yesterday = true;
+        req.history_sources = groups[..MAX_HISTORY_SOURCES].to_vec();
+        assert_eq!(db.update_routine(&created.id, &req).unwrap().history_sources.len(), MAX_HISTORY_SOURCES);
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub(crate) struct DbVersions {
     pub soul: AtomicU64,
     pub policies: AtomicU64,
     pub conversations: AtomicU64,
+    pub models: AtomicU64,
     pub messages: AtomicU64,
     pub suppress_people_touch: AtomicBool,
     pub suppress_conv_preview: AtomicBool,
@@ -38,6 +39,7 @@ impl DbVersions {
         self.policies.fetch_add(1, Ordering::Release);
         self.conversations.fetch_add(1, Ordering::Release);
         self.messages.fetch_add(1, Ordering::Release);
+        self.models.fetch_add(1, Ordering::Release);
     }
 
     fn bump_table(&self, table: &str, check_suppress: bool) {
@@ -63,6 +65,9 @@ impl DbVersions {
                     self.episodes.fetch_add(1, Ordering::Release);
                     self.policies.fetch_add(1, Ordering::Release);
                 }
+            }
+            "providers" | "model_roles" => {
+                self.models.fetch_add(1, Ordering::Release);
             }
             "messages" => {
                 self.messages.fetch_add(1, Ordering::Release);
@@ -396,6 +401,7 @@ pub(crate) struct DbCache {
         u64,
         HashMap<(String, Option<(String, String)>), Arc<CachedMentionsData>>,
     ),
+    pub history_chunks: HashMap<[u8; 32], (Instant, String)>,
     pub last_touched_person: Option<(String, Instant)>,
 }
 

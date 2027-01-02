@@ -9,7 +9,7 @@ import { SoulMemoryDigestTab, type DigestNumberKey } from '@/components/soul/Sou
 import { SoulPersonaTab } from '@/components/soul/SoulPersonaTab'
 import { SoulPolicyDialog, type PolicyAdvancedForm } from '@/components/soul/SoulPolicyDialog'
 import { SoulRoutineConfirmDialogs } from '@/components/soul/SoulRoutineConfirmDialogs'
-import { SoulRoutineDialog } from '@/components/soul/SoulRoutineDialog'
+import { SoulRoutineDialog, type RoutineHistory } from '@/components/soul/SoulRoutineDialog'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { errorMessage } from '@/lib/errors'
@@ -323,8 +323,9 @@ export function SoulPage({
   const [rtDlg, setRtDlg] = useState<{
     open: boolean; editing: T.RoutineDto | null; name: string; convId: string
     schedule: RoutineScheduleForm; prompt: string; saving: boolean
+    history: RoutineHistory
   }>(() => ({
-    open: false, editing: null, name: '', convId: '',
+    open: false, editing: null, name: '', convId: '', history: { historyYesterday: false, historySources: [] },
     schedule: defaultRoutineScheduleForm('daily', defaultLocalOnceSpec()), prompt: '', saving: false,
   }))
   const [deletingRoutine, setDeletingRoutine] = useState<T.RoutineDto | null>(null)
@@ -336,6 +337,10 @@ export function SoulPage({
     setRtDlg({
       open: true, editing: r, name: r?.name ?? '', convId: r?.conversationId ?? (conversations[0]?.id ?? ''),
       schedule: r ? routineScheduleFormFrom(r, defaultLocalOnceSpec()) : defaultRoutineScheduleForm('daily', defaultLocalOnceSpec()),
+      history: {
+        historyYesterday: r?.historyYesterday ?? false,
+        historySources: r?.historyYesterday && r.channel === 'web' ? r.historySources ?? [] : [],
+      },
       prompt: r?.prompt ?? '', saving: false,
     })
   }
@@ -350,6 +355,7 @@ export function SoulPage({
       name: rtDlg.name.trim(), conversationId: rtDlg.convId,
       scheduleKind: rtDlg.schedule.kind, scheduleSpec: schedule.spec,
       prompt: rtDlg.prompt.trim(), enabled: editing ? editing.enabled : true,
+      ...rtDlg.history,
     }
     const session = tokens.current(D.routine)
     setRtDlg((d) => ({ ...d, saving: true }))
@@ -462,7 +468,8 @@ export function SoulPage({
         open={rtDlg.open} editingRoutine={rtDlg.editing} conversations={conversations}
         rtName={rtDlg.name} rtConvId={rtDlg.convId} rtSchedule={rtDlg.schedule} rtPrompt={rtDlg.prompt} savingRoutine={rtDlg.saving}
         onNameChange={(name) => setRtDlg((d) => ({ ...d, name }))}
-        onConversationChange={(convId) => setRtDlg((d) => ({ ...d, convId }))}
+        onConversationChange={(convId) => setRtDlg((d) => ({ ...d, convId, history: { ...d.history, historySources: [] } }))}
+        history={rtDlg.history} onHistoryChange={(history) => setRtDlg((d) => ({ ...d, history }))}
         onScheduleChange={(schedule) => setRtDlg((d) => ({ ...d, schedule }))}
         onScheduleKindChange={(kind) => setRtDlg((d) => ({ ...d, schedule: defaultRoutineScheduleForm(kind, defaultLocalOnceSpec()) }))}
         onPromptChange={(prompt) => setRtDlg((d) => ({ ...d, prompt }))}

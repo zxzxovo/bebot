@@ -425,12 +425,15 @@ dto! {
         pub conversation_title: String, pub channel: ChannelKind,
         pub schedule_kind: RoutineScheduleKind, pub schedule_spec: String,
         pub schedule_label: String, pub prompt: String, pub enabled: bool,
+        pub history_yesterday: bool, pub history_sources: Vec<String>,
         pub last_run_at: Option<String>, pub next_run_at: Option<String>,
         pub last_status: String, pub last_error: Option<String>,
     }
     pub struct UpsertRoutineRequest {
         pub name: String, pub conversation_id: String, pub schedule_kind: RoutineScheduleKind,
         pub schedule_spec: String, pub prompt: String, pub enabled: Option<bool>,
+        #[serde(default)] pub history_yesterday: bool,
+        #[serde(default)] pub history_sources: Vec<String>,
     }
     pub struct ChannelStatusSummaryDto {
         pub kind: ChannelKind, pub name: String, pub enabled: bool,

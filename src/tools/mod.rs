@@ -1,3 +1,4 @@
+pub mod history;
 pub mod image;
 pub mod memory;
 pub mod routine;
@@ -14,6 +15,8 @@ pub fn build_default_registry(db: Db, llm: Arc<dyn LlmGateway>, media: MediaStor
     let mut registry = ToolRegistry::new();
     registry.register(Arc::new(web::WebSearchTool::new()));
     registry.register(Arc::new(web::WebFetchTool::new()));
+    registry.register(Arc::new(history::SearchChatHistory(db.clone())));
+    registry.register(Arc::new(history::SummarizeChatHistory { db: db.clone(), llm: llm.clone(), media: media.clone() }));
     registry.register(Arc::new(image::GenerateImageTool::new(llm, media)));
     registry.register(Arc::new(memory::SearchMemoryTool::new(db.clone())));
     registry.register(Arc::new(memory::SaveMemoryTool::new(db.clone())));

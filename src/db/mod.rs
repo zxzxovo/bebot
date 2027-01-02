@@ -1,6 +1,7 @@
 pub(crate) mod cache;
 mod channels;
 mod conversations;
+pub mod history;
 mod memory;
 mod providers;
 pub(crate) mod restore;
@@ -47,6 +48,7 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
     (17, "0017_episode_lifecycle", include_str!("migrations/0017_episode_lifecycle.sql")),
     (18, "0018_message_delivery_time", include_str!("migrations/0018_message_delivery_time.sql")),
     (19, "0019_quarantine_private_lore", include_str!("migrations/0019_quarantine_private_lore.sql")),
+    (20, "0020_routine_history", include_str!("migrations/0020_routine_history.sql")),
 ];
 
 #[derive(Debug, Clone)]
@@ -542,11 +544,12 @@ mod tests {
         }
         conn.execute_batch(
             "INSERT INTO conversations (id, channel, title, is_group, created_at, updated_at) VALUES ('dm', 'qq', 'shared', 0, 't', 't'), ('group', 'qq', 'shared', 1, 't', 't');
+             INSERT INTO routines (id, name, conversation_id, schedule_kind, schedule_spec, prompt, created_at, updated_at) VALUES ('old', 'old', 'group', 'daily', '08:00', 'fixture', 't', 't');
              INSERT INTO messages (id, conversation_id, sender_role, sender_name, content, created_at, delivery_status, seq) VALUES ('legacy', 'group', 'assistant', 'bot', 'fixture', 't', 'sent', 1);
              INSERT INTO group_lore (id, group_name, channel, phrase, meaning, created_at, updated_at, conversation_id) VALUES ('private', 'shared', 'qq', 'x', 'fixture', 't', 't', 'dm'), ('valid', 'shared', 'qq', 'y', 'fixture', 't', 't', 'group');",
         ).unwrap();
         let db = Db::from_conn(conn, false);
-        for (version, table, column) in [(18, "messages", "delivered_at"), (19, "group_lore", "private_source")] {
+        for (version, table, column) in [(18, "messages", "delivered_at"), (19, "group_lore", "private_source"), (20, "routines", "history_yesterday")] {
             exec_batch(&db, &format!("CREATE TEMP TRIGGER interrupt BEFORE INSERT ON _migrations WHEN NEW.version = {version} BEGIN SELECT RAISE(ABORT, 'simulated interruption'); END;"));
             assert!(db.run_migrations().unwrap_err().to_string().contains("simulated interruption"));
             assert_eq!(q1::<i32>(&db, "SELECT max(version) FROM _migrations", []), version - 1);
@@ -555,6 +558,8 @@ mod tests {
         }
         db.run_migrations().unwrap();
         db.run_migrations().unwrap();
+        let old = db.get_routine("old").unwrap().unwrap();
+        assert!(!old.history_yesterday && old.history_sources.is_empty());
         assert!(q1::<bool>(&db, "SELECT delivered_at IS NULL AND content = 'fixture' FROM messages WHERE id = 'legacy'", []));
         assert_eq!(q1::<i32>(&db, "SELECT count(*) FROM group_lore", []), 2);
         let visible = db.list_lore().unwrap();

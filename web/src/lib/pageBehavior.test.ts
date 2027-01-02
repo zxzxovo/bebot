@@ -945,6 +945,91 @@ describe('real App and ChatPage with local HTTP fixtures', () => {
   })
 })
 
+describe('routine history', () => {
+  const dialog = () => page.getByRole('dialog')
+  const select = async (id: string, name: string) => {
+    await dialog().locator(`#${id}`).click()
+    await page.getByRole('option', { name, exact: true }).click()
+  }
+  const yesterday = '昨日全天 · 智能总结'
+  const group = () => dialog().getByRole('checkbox', { name: /会话 g/ })
+
+  test('only explicit group picks persist and changing the target or preload clears them', async () => {
+    defaults['GET /api/conversations'] = [conversation('a'), { ...conversation('g'), channel: 'qq', isGroup: true },
+      { ...conversation('dm'), channel: 'telegram' }, { ...conversation('web'), isGroup: true }]
+    await openApp(); await navigate('灵魂与能力')
+    await page.getByRole('tab', { name: '工具与定时' }).click()
+    await btn('新建定时任务').first().click()
+    await bExp(dialog().locator('#rt-history')).toHaveText('不预载')
+    await lbl('任务名称').fill('讨论摘要')
+    await lbl('到点后让 BeBot 做什么').fill('提炼要点')
+    await select('rt-history', yesterday)
+    await bExp(dialog().getByRole('checkbox')).toHaveCount(1)
+    await bExp(group()).not.toBeChecked()
+    await group().click()
+    await select('rt-history', '不预载')
+    await bExp(group()).toHaveCount(0)
+    await select('rt-history', yesterday)
+    await bExp(group()).not.toBeChecked()
+    await group().click()
+    const routine = {
+      id: 'r', name: '讨论摘要', conversationId: 'a', conversationTitle: '会话 a', channel: 'web',
+      scheduleKind: 'daily', scheduleSpec: '09:00', scheduleLabel: '每天 09:00', prompt: '提炼要点', enabled: true,
+      historyYesterday: true, historySources: ['g'], lastRunAt: null, nextRunAt: null, lastStatus: 'idle', lastError: null,
+    }
+    enqueue('POST /api/routines', { body: routine })
+    const create = page.waitForRequest((r) => r.method() === 'POST' && r.url().endsWith('/api/routines'))
+    await btn('保存', dialog()).click()
+    expect((await create).postDataJSON()).toMatchObject({ conversationId: 'a', historyYesterday: true, historySources: ['g'] })
+    await bExp(page.getByText('聊天上下文：昨日预载（1 个群）')).toBeVisible()
+    await btn('编辑定时任务').click()
+    await bExp(group()).toBeChecked()
+    await page.setViewportSize({ width: 360, height: 600 })
+    await bExp(btn('保存', dialog())).toBeInViewport()
+    expect(await dialog().evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true)
+    await select('rt-target', '会话 g (QQ)')
+    await bExp(group()).toHaveCount(0)
+    await select('rt-target', '会话 a (WEB)')
+    await bExp(group()).not.toBeChecked()
+    await select('rt-target', '会话 g (QQ)')
+    enqueue('PUT /api/routines/r', { body: { ...routine, conversationId: 'g', channel: 'qq', historySources: [] } })
+    await btn('保存', dialog()).click()
+    await bExp(dialog()).toHaveCount(0)
+    expect(JSON.parse(writes.find((w) => w.key === 'PUT /api/routines/r')!.raw)).toMatchObject({ conversationId: 'g', historyYesterday: true, historySources: [] })
+  })
+
+  test('missing groups require explicit removal, and old routines default to no preload', async () => {
+    const legacy = {
+      id: 'r', name: '原有任务', conversationId: 'a', conversationTitle: '会话 a', channel: 'web',
+      scheduleKind: 'daily', scheduleSpec: '09:00', scheduleLabel: '每天 09:00', prompt: '提醒', enabled: true,
+      lastRunAt: null, nextRunAt: null, lastStatus: 'idle', lastError: null,
+    }
+    defaults['GET /api/routines'] = [legacy, { ...legacy, id: 'stale', historyYesterday: true, historySources: ['gone'] }]
+    await openApp(); await navigate('灵魂与能力')
+    await page.getByRole('tab', { name: /工具与定时/ }).click()
+    await btn('编辑定时任务').last().click()
+    await bExp(btn('保存', dialog())).toBeDisabled()
+    await btn('清空后重选', dialog()).click()
+    await bExp(btn('保存', dialog())).toBeEnabled()
+    await btn('取消', dialog()).click()
+    await btn('编辑定时任务').first().click()
+    await bExp(dialog().locator('#rt-history')).toHaveText('不预载')
+    enqueue('PUT /api/routines/r', { body: legacy })
+    await btn('保存', dialog()).click()
+    await bExp(dialog()).toHaveCount(0)
+    expect(JSON.parse(writes[0]!.raw)).toMatchObject({ historyYesterday: false, historySources: [] })
+  })
+
+  test('a proactive summary exposes the saved coverage in chat', async () => {
+    const call = { id: 'h', toolName: 'summarize_chat_history', summary: '总结聊天记录', resultSnippet: '2 个群，覆盖 48 条消息', durationLabel: '1s' }
+    defaults['GET /api/conversations/a/messages'] = [{ ...message('summary', '昨日讨论摘要'), toolCalls: [call] }]
+    await openApp()
+    await btn('聊天总结覆盖范围').click()
+    await bExp(scroller().getByText(call.summary)).toBeVisible()
+    await bExp(scroller().getByText(call.resultSnippet)).toBeVisible()
+  })
+})
+
 describe('web_search provider credentials in SoulPage', () => {
   const TAVILY_KEY = 'tvly-fixture-tavily-key', BRAVE_KEY = 'brave-fixture-brave-key'
   const field = (key: string, label: string, kind: ToolConfigFieldDto['kind'], value: string, extra: Partial<ToolConfigFieldDto> = {}): ToolConfigFieldDto => ({

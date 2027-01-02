@@ -267,6 +267,7 @@ export function SoulCapabilitiesTab({
                       </div>
                       <p className="line-clamp-2 text-xs leading-relaxed text-muted-foreground">{rt.prompt}</p>
                       <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">
+                        <span>聊天上下文：{rt.historyYesterday ? (rt.historySources?.length ? `昨日预载（${rt.historySources.length} 个群）` : '昨日预载（当前会话）') : '不预载'}</span>
                         {rt.nextRunAt && <span>下次：{rt.nextRunAt}</span>}
                         {rt.lastRunAt && <span>上次：{rt.lastRunAt}</span>}
                         {rt.lastStatus === 'error' && rt.lastError && <span className="text-destructive">失败：{rt.lastError}</span>}

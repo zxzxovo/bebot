@@ -330,7 +330,7 @@ impl ToolRegistry {
     }
 }
 
-fn call_dto(tool_name: impl Into<String>, summary: impl Into<String>, result_snippet: impl Into<String>, started: Instant) -> ToolCallDto {
+pub(crate) fn call_dto(tool_name: impl Into<String>, summary: impl Into<String>, result_snippet: impl Into<String>, started: Instant) -> ToolCallDto {
     ToolCallDto {
         id: format!("tc-{}", Uuid::new_v4().simple()),
         tool_name: tool_name.into(),
