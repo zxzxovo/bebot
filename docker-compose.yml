@@ -1,7 +1,7 @@
 services:
   bebot:
     build: .
-    image: bebot:0.1.4
+    image: bebot:0.1.5
     container_name: bebot
     restart: unless-stopped
     ports:

@@ -263,7 +263,7 @@ export function SystemPage({ status, onRefresh, onChangePassword }: SystemPagePr
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <span className="text-sm font-medium text-foreground">BeBot</span>
               <Badge variant="secondary" className="h-5 rounded px-1.5 font-mono text-[11px] font-normal text-foreground">
-                v{status?.version ?? '0.1.4'}
+                v{status?.version ?? '0.1.5'}
               </Badge>
               <a href="https://github.com/zxzxovo/bebot" target="_blank" rel="noreferrer" className="text-xs text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">
                 GitHub · MIT
